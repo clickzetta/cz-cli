@@ -485,14 +485,56 @@ resolve_executable() (
   printf '%s/%s\\n' "$EXECUTABLE_DIR" "\${EXECUTABLE##*/}"
 )
 
+npm_shim_target() {
+  # Match the two node exec lines emitted by npm cmd-shim. Only the global and
+  # local npm layouts are accepted, and the shim is read as text.
+  awk '
+    { sub(/\\r$/, "") }
+    NR == 1 && $0 != "#!/bin/sh" { exit }
+    NR > 16 { exit }
+    /^  exec "\\$basedir\\/node" +/ { bundled = $0 }
+    /^  exec node +"\\$basedir\\/(node_modules|\\.\\.)\\/@clickzetta\\/cz-cli\\/bin\\/run\\.js" "\\$@"$/ {
+      sub(/^  exec node +/, "")
+      sub(/^  exec "\\$basedir\\/node" +/, "", bundled)
+      if ($0 != bundled) exit
+      sub(/^"\\$basedir\\//, "")
+      sub(/" "\\$@"$/, "")
+      print
+      exit
+    }
+  ' "$1"
+}
+
 has_runtime_assets() (
   EXECUTABLE=$(resolve_executable "$1") || return 1
+  NODE=node
+  SHIM_TARGET=
+  case "$EXECUTABLE" in
+    */@clickzetta/cz-cli/bin/run.js) ;;
+    *)
+      case "$(uname -s)" in
+        *CYGWIN*|*MINGW*|*MSYS*)
+          SHIM_TARGET=$(npm_shim_target "$EXECUTABLE" 2>/dev/null) || SHIM_TARGET=
+          if [ -n "$SHIM_TARGET" ]; then
+            SHIM_DIR=$(dirname -- "$EXECUTABLE")
+            EXECUTABLE=$(resolve_executable "$SHIM_DIR/$SHIM_TARGET") || return 1
+            if [ -x "$SHIM_DIR/node" ]; then NODE="$SHIM_DIR/node"; fi
+          fi
+          ;;
+      esac
+      ;;
+  esac
+
   NPM_LAUNCHER=0
   case "$EXECUTABLE" in
     */@clickzetta/cz-cli/bin/run.js)
       NPM_LAUNCHER=1
+      LAUNCHER_PATH="$EXECUTABLE"
+      if [ -n "$SHIM_TARGET" ] && command -v cygpath > /dev/null 2>&1; then
+        LAUNCHER_PATH=$(cygpath -w "$EXECUTABLE") || return 1
+      fi
       # Use the installed npm resolver without invoking its download path.
-      NATIVE=$(node -e '
+      NATIVE=$("$NODE" -e '
         const path = require("node:path")
         const binDir = path.dirname(process.argv[1])
         const pkg = require(path.join(binDir, "..", "package.json"))
@@ -501,7 +543,14 @@ has_runtime_assets() (
         const installed = require(path.join(binDir, "platform.js")).resolveInstalledBinary()
         if (!installed) process.exit(1)
         process.stdout.write(installed.binPath)
-      ' -- "$EXECUTABLE" "$VERSION" 2>/dev/null) || return 1
+      ' -- "$LAUNCHER_PATH" "$VERSION" 2>/dev/null) || return 1
+      case "$NATIVE" in
+        [A-Za-z]:*|\\\\\\\\*)
+          if command -v cygpath > /dev/null 2>&1; then
+            NATIVE=$(cygpath -u "$NATIVE") || return 1
+          fi
+          ;;
+      esac
       EXECUTABLE=$(resolve_executable "$NATIVE") || return 1
       ;;
   esac

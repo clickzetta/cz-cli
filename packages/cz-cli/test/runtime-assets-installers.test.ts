@@ -59,17 +59,18 @@ async function withPosixInstaller(
     run: (dir?: string) => ReturnType<typeof Bun.spawnSync>
     installedVersion: () => string
   }) => void,
+  shimTarget?: "node_modules" | "..",
 ) {
   const { renderBootstrapSh } = await import("../../../scripts/cos-release.mjs")
   const work = mkdtempSync(join(tmpdir(), "cz-posix-repair-"))
   try {
     const staging = join(work, "archive contents")
     const installDir = join(work, "cz-cli's bin")
-    const pathDir = join(work, "PATH bin")
+    const pathDir = shimTarget === ".." ? join(work, "node_modules", ".bin") : join(work, "PATH bin")
     const archive = join(work, "release.tar.gz")
     const marker = join(work, "downloads")
     const version = "2.0.4"
-    for (const dir of [staging, installDir, pathDir]) mkdirSync(dir)
+    for (const dir of [staging, installDir, pathDir]) mkdirSync(dir, { recursive: true })
     writeFileSync(join(staging, "setup.sh"), read("scripts/setup.sh"))
     writeFileSync(join(staging, "cz-cli"), `#!/bin/sh\nprintf '%s\\n' '${version}'\n`, { mode: 0o755 })
     for (const asset of CLICKZETTA_RUNTIME_ASSETS) {
@@ -77,7 +78,7 @@ async function withPosixInstaller(
     }
     const packed = Bun.spawnSync(["tar", "-czf", archive, "-C", staging, "."])
     expect(packed.exitCode, packed.stderr.toString()).toBe(0)
-    writeFileSync(join(pathDir, "uname"), '#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n', { mode: 0o755 })
+    writeFileSync(join(pathDir, "uname"), `#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo ${shimTarget ? "MINGW64_NT-10.0" : "Linux"} ;; esac\n`, { mode: 0o755 })
     writeFileSync(
       join(pathDir, "curl"),
       '#!/bin/sh\nprintf "download\\n" >> "$DOWNLOADS"\n[ "$3" = https://example.invalid/release.tar.gz ] && [ "$4" = -o ] && cp "$FIXTURE_ARCHIVE" "$5"\n',
@@ -88,10 +89,11 @@ async function withPosixInstaller(
       version,
       channel: "stable",
       platforms: {
-        "linux-x64-musl": {
+        [shimTarget ? "win32-x64" : "linux-x64-musl"]: {
           url: "https://example.invalid/release.tar.gz",
           archive: "release.tar.gz",
           format: "tar.gz",
+          binary: "cz-cli",
           checksum: createHash("sha256").update(readFileSync(archive)).digest("hex"),
         },
       },
@@ -200,9 +202,15 @@ describe("runtime assets reach the installed binary", () => {
     })
   })
 
-  test.skipIf(process.platform === "win32")("the POSIX installer checks the official npm launcher's selected binary", async () => {
+  test.skipIf(process.platform === "win32").each([
+    ["symlink", undefined],
+    ["global Git Bash shim", "node_modules"],
+    ["local Git Bash shim", ".."],
+  ] as const)("the POSIX installer checks the npm launcher's selected binary through a %s", async (_, shimTarget) => {
     await withPosixInstaller((fixture) => {
-      const scope = join(fixture.work, "npm's prefix", "lib", "node_modules", "@clickzetta")
+      const scope = shimTarget
+        ? join(fixture.pathDir, shimTarget, "@clickzetta")
+        : join(fixture.work, "npm's prefix", "lib", "node_modules", "@clickzetta")
       const launcher = join(scope, "cz-cli", "bin")
       const platform = join(scope, `cz-cli-${process.platform}-${process.arch}`)
       const platformBin = join(platform, "bin")
@@ -220,7 +228,45 @@ describe("runtime assets reach the installed binary", () => {
       writeFileSync(join(platform, "package.json"), JSON.stringify({ version: fixture.version }))
       writeFileSync(join(nativeDir, "cz-cli"), readFileSync(join(fixture.staging, "cz-cli")), { mode: 0o755 })
       symlinkSync(join(nativeDir, "cz-cli"), join(platformBin, "cz-cli"))
-      symlinkSync(join(launcher, "run.js"), join(fixture.pathDir, "cz-cli"))
+      if (!shimTarget) {
+        symlinkSync(join(launcher, "run.js"), join(fixture.pathDir, "cz-cli"))
+      } else {
+        const node = Bun.spawnSync(["sh", "-c", "command -v node"]).stdout.toString().trim()
+        // The sh output of npm cmd-shim for the package's #!/usr/bin/env node entry.
+        writeFileSync(join(fixture.pathDir, "cz-cli"), `#!/bin/sh
+basedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")
+
+case \`uname\` in
+    *CYGWIN*|*MINGW*|*MSYS*)
+        if command -v cygpath > /dev/null 2>&1; then
+            basedir=\`cygpath -w "$basedir"\`
+        fi
+    ;;
+esac
+
+if [ -x "$basedir/node" ]; then
+  exec "$basedir/node"  "$basedir/${shimTarget}/@clickzetta/cz-cli/bin/run.js" "$@"
+else
+  exec node  "$basedir/${shimTarget}/@clickzetta/cz-cli/bin/run.js" "$@"
+fi
+`, { mode: 0o755 })
+        // Use the real launcher and resolver, with simulated Windows path translation.
+        writeFileSync(join(fixture.pathDir, "cygpath"), `#!/bin/sh
+case "$1" in
+  -w) printf 'C:%s\\n' "$2" ;;
+  -u) printf '%s\\n' "\${2#C:}" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 })
+        writeFileSync(join(fixture.pathDir, "node"), `#!/bin/sh
+if [ "$1" = -e ]; then
+  native=$(${JSON.stringify(node)} "$1" "$2" "$3" "\${4#C:}" "$5") || exit 1
+  printf 'C:%s\\n' "$native"
+  exit
+fi
+exec ${JSON.stringify(node)} "\${1#C:}" "$2"
+`, { mode: 0o755 })
+      }
       writeFileSync(
         join(fixture.pathDir, "npm"),
         '#!/bin/sh\nprintf "unexpected npm\\n" >> "$DOWNLOADS"\nexit 1\n',
@@ -245,7 +291,7 @@ describe("runtime assets reach the installed binary", () => {
       expect(readFileSync(join(fixture.installDir, "cz-cli"))).toEqual(readFileSync(join(fixture.staging, "cz-cli")))
       for (const asset of CLICKZETTA_RUNTIME_ASSETS) expect(readFileSync(join(fixture.installDir, asset), "utf-8")).toBe(asset)
       expect(existsSync(join(nativeDir, CLICKZETTA_RUNTIME_ASSETS[0]))).toBe(false)
-    })
+    }, shimTarget)
   })
 
   test.skipIf(process.platform === "win32")("the POSIX repair replaces an executable symlink in INSTALL_DIR", async () => {
