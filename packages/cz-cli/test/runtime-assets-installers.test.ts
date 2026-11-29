@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -104,6 +105,81 @@ describe("runtime assets reach the installed binary", () => {
     expect(missing).toEqual([])
     // A list with no caller ships nothing, which is the bug this replaces.
     expect(ps1).toContain("Copy-RuntimeAssets $ExtractDir $InstallDir")
+  })
+
+  test.skipIf(process.platform === "win32")("the generated POSIX installer repairs missing assets at the same version", async () => {
+    const { renderBootstrapSh } = await import("../../../scripts/cos-release.mjs")
+    const work = mkdtempSync(join(tmpdir(), "cz-posix-repair-"))
+    try {
+      const staging = join(work, "archive contents")
+      const installDir = join(work, "cz-cli's bin")
+      const pathDir = join(work, "PATH bin")
+      const alternateDir = join(work, "alternate bin")
+      const archive = join(work, "release.tar.gz")
+      const marker = join(work, "downloads")
+      const version = "2.0.4"
+      const binary = join(installDir, "cz-cli")
+      for (const dir of [staging, installDir, pathDir]) mkdirSync(dir)
+      writeFileSync(join(staging, "setup.sh"), read("scripts/setup.sh"))
+      writeFileSync(join(staging, "cz-cli"), `#!/bin/sh\nprintf '%s\\n' '${version}'\n`, { mode: 0o755 })
+      writeFileSync(binary, readFileSync(join(staging, "cz-cli")), { mode: 0o755 })
+      symlinkSync("../cz-cli's bin/cz-cli", join(pathDir, "cz-cli"))
+      for (const asset of CLICKZETTA_RUNTIME_ASSETS) {
+        writeFileSync(join(staging, asset), asset)
+        writeFileSync(join(installDir, asset), asset)
+        writeFileSync(join(pathDir, asset), asset)
+      }
+      const packed = Bun.spawnSync(["tar", "-czf", archive, "-C", staging, "."])
+      expect(packed.exitCode, packed.stderr.toString()).toBe(0)
+      writeFileSync(join(pathDir, "uname"), '#!/bin/sh\ncase "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n', { mode: 0o755 })
+      writeFileSync(
+        join(pathDir, "curl"),
+        '#!/bin/sh\nprintf "download\\n" >> "$DOWNLOADS"\n[ "$3" = https://example.invalid/release.tar.gz ] && [ "$4" = -o ] && cp "$FIXTURE_ARCHIVE" "$5"\n',
+        { mode: 0o755 },
+      )
+      const script = join(work, "bootstrap.sh")
+      writeFileSync(script, renderBootstrapSh({
+        version,
+        channel: "stable",
+        platforms: {
+          "linux-x64-musl": {
+            url: "https://example.invalid/release.tar.gz",
+            archive: "release.tar.gz",
+            format: "tar.gz",
+            checksum: createHash("sha256").update(readFileSync(archive)).digest("hex"),
+          },
+        },
+      }))
+      const env = {
+        PATH: `${pathDir}:${process.env.PATH}`,
+        HOME: join(work, "home"),
+        NON_INTERACTIVE: "1",
+        CZ_LIBC: "musl",
+        DOWNLOADS: marker,
+        FIXTURE_ARCHIVE: archive,
+      }
+      const run = (dir: string) => {
+        const result = Bun.spawnSync(["sh", script], { env: { ...env, INSTALL_DIR: dir } })
+        expect(result.exitCode, result.stderr.toString()).toBe(0)
+        return result.stdout.toString()
+      }
+      const installedVersion = () => Bun.spawnSync(["cz-cli", "--version"], { env }).stdout.toString().trim()
+      expect(installedVersion()).toBe(version)
+      expect(run(alternateDir)).toContain(`Version ${version} already installed`)
+      expect(existsSync(marker)).toBe(false)
+      expect(existsSync(alternateDir)).toBe(false)
+
+      rmSync(join(installDir, CLICKZETTA_RUNTIME_ASSETS[0]))
+      run(installDir)
+      expect(existsSync(join(installDir, CLICKZETTA_RUNTIME_ASSETS[0]))).toBe(true)
+      for (const asset of CLICKZETTA_RUNTIME_ASSETS) expect(readFileSync(join(installDir, asset), "utf-8")).toBe(asset)
+      expect(installedVersion()).toBe(version)
+      expect(existsSync(join(installDir, "cz-agent"))).toBe(true)
+      expect(run(installDir)).toContain(`Version ${version} already installed`)
+      expect(readFileSync(marker, "utf-8")).toBe("download\n")
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
   })
 
   test("the brand plugin's relative imports are all shipped assets", () => {

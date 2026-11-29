@@ -466,6 +466,26 @@ verify_checksum() {
   fi
 }
 
+has_runtime_assets() (
+  EXECUTABLE="$1"
+  LINKS=0
+  # The runtime uses dirname(process.execPath). Follow the PATH entry's symlinks
+  # with plain readlink so this also works without GNU readlink -f.
+  while [ -L "$EXECUTABLE" ]; do
+    [ "$LINKS" -lt 40 ] || return 1
+    TARGET=$(readlink -- "$EXECUTABLE" 2>/dev/null) || return 1
+    case "$TARGET" in
+      /*) EXECUTABLE="$TARGET" ;;
+      *) EXECUTABLE="$(dirname -- "$EXECUTABLE")/$TARGET" ;;
+    esac
+    LINKS=$((LINKS + 1))
+  done
+  EXECUTABLE_DIR=$(dirname -- "$EXECUTABLE")
+  for ASSET in ${CLICKZETTA_RUNTIME_ASSETS.map(shellQuote).join(" ")}; do
+    [ -f "$EXECUTABLE_DIR/$ASSET" ] || return 1
+  done
+)
+
 check_version() {
   EXISTING_PATH=$(command -v cz-cli 2>/dev/null || true)
   if [ -z "$EXISTING_PATH" ]; then
@@ -479,8 +499,11 @@ check_version() {
     exit 1
   fi
   if [ "$INSTALLED_VERSION" = "$VERSION" ]; then
-    echo "Version $VERSION already installed"
-    exit 0
+    if has_runtime_assets "$EXISTING_PATH"; then
+      echo "Version $VERSION already installed"
+      exit 0
+    fi
+    echo "Reinstalling version $VERSION to restore runtime assets"
   fi
 }
 

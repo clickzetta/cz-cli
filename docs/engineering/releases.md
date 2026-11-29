@@ -13,3 +13,7 @@ GitHub marks the release as a prerelease. Nightly publishes to its own channel a
 ## Stable
 
 Stable releases use `vX.Y.Z` and follow the authorized manual release process. The workflow builds for multiple platforms, publishes to COS and npm, updates the default installation channel, and creates a GitHub Release.
+
+## POSIX installer
+
+The generated POSIX bootstrap skips the archive download for a matching `cz-cli --version` only when every file in `CLICKZETTA_RUNTIME_ASSETS` exists beside the executable selected by PATH. It follows executable symlinks where supported because the runtime loads assets beside `process.execPath`. If an asset is missing or the symlink target cannot be resolved, the bootstrap downloads the same-version archive, verifies its checksum when a verifier is available, extracts it, and runs `setup.sh` at the configured `INSTALL_DIR` (default `$HOME/.local/bin`).
