@@ -16,4 +16,6 @@ Stable releases use `vX.Y.Z` and follow the authorized manual release process. T
 
 ## POSIX installer
 
-The generated POSIX bootstrap skips the archive download for a matching `cz-cli --version` only when every file in `CLICKZETTA_RUNTIME_ASSETS` exists beside the executable selected by PATH. It follows executable symlinks where supported because the runtime loads assets beside `process.execPath`. If an asset is missing or the symlink target cannot be resolved, the bootstrap downloads the same-version archive, verifies its checksum when a verifier is available, extracts it, and runs `setup.sh` at the configured `INSTALL_DIR` (default `$HOME/.local/bin`).
+The generated POSIX bootstrap skips the archive download for a matching `cz-cli --version` only when every file in `CLICKZETTA_RUNTIME_ASSETS` exists beside the resolved native executable. For the official npm launcher on PATH, the bootstrap uses the launcher's installed platform resolver to locate that executable. It follows executable symlinks because the runtime loads assets beside `process.execPath`.
+
+If the bootstrap cannot confirm a complete same-version installation, it downloads the archive, verifies its checksum when a verifier is available, extracts it, and runs `setup.sh` at the configured `INSTALL_DIR` (default `$HOME/.local/bin`). During this repair, setup atomically replaces a destination symlink to a file with the staged archive executable, leaving the symlink's former target intact. The bootstrap reports when an earlier PATH entry still selects a different installation.
