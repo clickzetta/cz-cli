@@ -20,7 +20,7 @@
 
 ## SQL 与命令参数
 
-- **写操作判断**：不要对 SQL 原文跑正则。先去掉字符串和注释、跳过 CTE，再找括号深度为 0 的关键字；看不懂的 SQL 一律当写操作。新的写动词加进 [readonly.ts](../../packages/clickzetta-sdk/src/sql/readonly.ts) 的 `WRITE` 并补测试。证据：[#194](https://github.com/clickzetta/cz-cli/pull/194)。
+- **Use the SDK scanner for SQL write checks.** The SDK classifier checks unquoted SQL for write keywords, including inside CTE bodies. The CLI's `DELETE`/`UPDATE` guard skips leading CTEs to locate the outer statement and checks for a `WHERE` at that statement's depth. Follow the [SQL write approval contract](sql.md#写入审批) for unfamiliar statements and syntax the scanner cannot track. When adding a write verb, update the [SDK classifier](../../packages/clickzetta-sdk/src/sql/readonly.ts) and extend the [CLI regression tests](../../packages/cz-cli/test/sql-readonly.test.ts). [PR #126](https://github.com/clickzetta/cz-cli/pull/126), [PR #194](https://github.com/clickzetta/cz-cli/pull/194)
 - **写操作门挡不住跳过权限的调用方**：外部 Agent（通过 [MCP 或客户端集成](skills.md) 接入时）若被配置为自动放行工具调用或直接附带 `--write` 执行 cz-cli，这时 `WRITE_NOT_ALLOWED` 不会停下来等人确认。要真正挡住外部 Agent 写操作，得在调用端权限配置或 cz-cli 侧强制限制，光改 SQL 只读判断不够。见 [Data Agent](data-agent.md#写操作门)。
 - **`--limit`**：yargs 会把 `--no-limit` 解析成 0，所以 `--limit 0` 表示不限制；负数和小数报 `USAGE_ERROR`。table 和 schema 命令共用 `parseLimit`。证据：[#193](https://github.com/clickzetta/cz-cli/pull/193)。
 - **cron 转换**：转换器表达不了的写法要么拒绝要么等价转换，不能悄悄改语义；但 Studio 里已存的 cron，用户没改就原样写回，不要重新校验后报错。证据：[#192](https://github.com/clickzetta/cz-cli/pull/192)、[#198](https://github.com/clickzetta/cz-cli/pull/198)。
