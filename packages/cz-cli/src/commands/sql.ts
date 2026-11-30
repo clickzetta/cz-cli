@@ -29,6 +29,7 @@ interface SqlArgs extends GlobalArgs {
   write: boolean
   "with-schema": boolean
   "truncate": boolean
+  mask: boolean
   file?: string
   execute?: string
   stdin: boolean
@@ -597,7 +598,7 @@ async function emitResult(
       aiMessage = aiMessage ? `${aiMessage} | ${truncMsg}` : truncMsg
     }
   }
-  rows = maskRows(columns, rows)
+  if (argv.mask !== false) rows = maskRows(columns, rows)
   logOperation("sql", { sql, ok: true, rows: rows.length, timeMs: Date.now() - t0 })
   successRows(columns, rows, { format, timeMs: Date.now() - t0, aiMessage, noHeader: !argv.header || argv.N, extra: extra ? { ...extra, ...(r.jobId ? { job_id: r.jobId } : {}) } : (r.jobId ? { job_id: r.jobId } : undefined) })
 }
@@ -714,7 +715,7 @@ async function handler(argv: SqlArgs): Promise<void> {
               logOperation("sql", { sql: stmt, ok: false, errorCode: r.errorCode })
             } else if (isQueryResult(r)) {
               const columns = r.columns.map((c) => c.name)
-              const rows = maskRows(columns, r.rows)
+              const rows = argv.mask === false ? r.rows : maskRows(columns, r.rows)
               const line = { index: i, sql: stmt, columns, rows, count: rows.length, time_ms: Date.now() - t0, ...(r.jobId ? { job_id: r.jobId } : {}) }
               process.stdout.write(renderOutput(line, format, batchField) + "\n")
               logOperation("sql", { sql: stmt, ok: true, rows: rows.length, timeMs: Date.now() - t0 })
@@ -881,6 +882,7 @@ export function registerSqlCommand(cli: Argv<GlobalArgs>): void {
               .option("write", { type: "boolean", default: false, describe: "Explicitly allow SQL writes, settings that change SQL lexing, and tokens the local check cannot follow ($$ quotes, #, stray \\ or */). Queries, optimizer hints, and other query settings do not require this flag. Does not bypass the DELETE/UPDATE without WHERE guard." })
               .option("with-schema", { type: "boolean", default: false, describe: "Attach table schema (columns) to the response for context" })
               .option("truncate", { type: "boolean", default: true, describe: "Truncate field values longer than 3000 chars. Use --no-truncate to disable." })
+              .option("mask", { type: "boolean", default: true, describe: "Mask sensitive values in SQL result rows. Use --no-mask to show them for this invocation." })
               .option("file", { alias: "f", type: "string", describe: "Read SQL from a file path" })
               .option("execute", { alias: "e", type: "string", describe: "SQL string (alternative to positional argument)" })
               .option("stdin", { type: "boolean", default: false, describe: "Read SQL from stdin" })
