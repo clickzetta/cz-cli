@@ -5,6 +5,7 @@ import { withClickZettaProfileOption } from "./clickzetta-profile-option.js"
 import { suggestClosest } from "./suggest.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
 import { UsageError } from "./usage-error.js"
+import { TASK_PARAM_FLAG, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
 import type { CliArgs } from "./connection/config.js"
 
 export interface GlobalArgs extends CliArgs {
@@ -44,6 +45,8 @@ function collapseDuplicateScalars(argv: Record<string, unknown>, instance: unkno
     // are arrays by definition, never a repeated option.
     if (key === "_" || key === "$0" || key === "--") continue
     if (Array.isArray(value) && !declaredArrays.has(key) && value.length > 1) {
+      // Task scheduling rejects repeated activation modes.
+      if (kebab(key) === "schedule-created-type") continue
       argv[key] = value[value.length - 1]
     }
   }
@@ -214,6 +217,18 @@ export function coalesceJsonArrayOptionArgs(args: string[]): string[] {
 export const INVOCATION_ARGS_KEY = "__czInvocationArgs"
 
 export function createCli(args: string[]) {
+  const hasParams = args.some((arg) => TASK_PARAMS_FLAG.test(arg))
+  const hasParam = args.some((arg) => TASK_PARAM_FLAG.test(arg))
+  const optionEnd = args.indexOf("--")
+  const options = optionEnd < 0 ? args : args.slice(0, optionEnd)
+  const hasDottedParams = options.some((arg) => {
+    const flag = arg.match(TASK_PARAMS_FLAG)
+    return flag?.[1] === "--" && flag[2] === "."
+  })
+  const hasDottedParam = options.some((arg) => {
+    const flag = arg.match(TASK_PARAM_FLAG)
+    return flag?.[1] === "--" && flag[2] === "."
+  })
   const cli = withClickZettaProfileOption(yargs(coalesceJsonArrayOptionArgs(args)))
   Object.defineProperty(cli, INVOCATION_ARGS_KEY, {
     value: args,
@@ -306,8 +321,8 @@ export function createCli(args: string[]) {
     // on field.replace, `--protocol http --protocol https` crashed in
     // normalizeProtocol, and `--profile p1 --profile p2` silently resolved to no
     // profile at all. Collapse to last-wins here — the GNU convention — but only
-    // for options NOT declared `array: true`, of which this CLI has 15 (`--set`,
-    // `--variable`, `--header`, …) that must keep collecting. yargs' global
+    // for options that accept last-wins. Array options such as `--set`,
+    // `--variable` and `--header` must keep collecting. yargs' global
     // `duplicate-arguments-array: false` cannot make that distinction: it would
     // reduce those to their last element too.
     //
@@ -322,6 +337,8 @@ export function createCli(args: string[]) {
     // needed here — a NaN in argv IS a rejected value. check() reports through
     // the fail handler, i.e. USAGE_ERROR with exit 2, like any other bad value.
     .check((argv) => {
+      if (hasDottedParams) throw new UsageError(TASK_PARAMS_USAGE)
+      if (hasDottedParam) throw new UsageError(TASK_PARAM_USAGE)
       const invalid = new Set<string>()
       for (const [key, value] of Object.entries(argv)) {
         if (key === "_" || key === "$0" || key === "--") continue
@@ -359,10 +376,13 @@ export function createCli(args: string[]) {
         failYargs.showHelp((help: string) => process.stdout.write(help + "\n"))
         throw new SubcommandHelpShown()
       }
+      // Yargs can quote stray parameter fragments in its diagnostics.
+      const redactParams = !err && (hasParams || hasParam)
+      if (redactParams) msg = hasParams ? TASK_PARAMS_USAGE : TASK_PARAM_USAGE
       // A UsageError carries OUR message, already complete. Running it through the
       // scan below could append "Did you mean '--limit'?" to a message about a
       // perfectly valid flag, because the scan only looks at the raw tokens.
-      const selfReported = err instanceof UsageError
+      const selfReported = redactParams || err instanceof UsageError
       const KNOWN_FLAGS = KNOWN_GLOBAL_FLAGS
       const KNOWN_COMMANDS = KNOWN_TOP_COMMANDS
       const knownFlagSet = new Set(KNOWN_FLAGS)
