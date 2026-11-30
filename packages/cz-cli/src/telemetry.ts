@@ -82,7 +82,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
   "N", "all", "allow-timeout", "async", "auto-lineage", "batch", "B", "browser",
   "continue", "c", "dangerously-skip-permissions", "dimension", "dry-run", "force",
   "fork", "global", "hidden", "include-columns", "include-preview", "include-secret",
-  "index", "keep-profiles", "mine", "open", "partitioned", "persist", "raw", "refresh",
+  "index", "keep-profiles", "mask", "mine", "open", "partitioned", "persist", "raw", "refresh",
   "refresh-llm", "remove-from-llm", "rerun", "resolve", "reveal", "sanitize",
   "save-params", "show-secret", "skip-check", "skip-verify", "snapshot", "stdin",
   "summary", "sync", "thinking", "truncate", "use", "validate-only", "verbose", "wait",

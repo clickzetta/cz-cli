@@ -50,6 +50,12 @@ test("SQL batch applies the masking choice to every result", async () => {
   }
 })
 
+test("SQL batch with masking disabled emits only the selected field", async () => {
+  const result = await execute("sql --batch --no-mask --field label", ["SELECT 1; SELECT 2"])
+  expect(result.exitCode).toBe(0)
+  expect(result.output.trim().split("\n")).toEqual(["sample", "sample"])
+})
+
 test("SQL CSV output honors the masking choice", async () => {
   const result = await execute("sql --format csv", ["SELECT 1", "--no-mask"])
   expect(result.exitCode).toBe(0)

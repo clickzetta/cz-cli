@@ -96,6 +96,16 @@ test("parseTrackingArgs does not let a value-less flag claim the next token", ()
   expect(args.debug).toBe("true")
 })
 
+test("parseTrackingArgs keeps SQL that follows either masking flag positional", () => {
+  const statement = "select label from sample_table"
+  for (const flag of ["mask", "no-mask"]) {
+    expect(parseTrackingArgs(["sql", `--${flag}`, statement])).toEqual({
+      positional: ["sql", statement],
+      args: { [flag]: "true" },
+    })
+  }
+})
+
 test("parseTrackingArgs still records the neighbour of a flag that takes a value", () => {
   // The two names declared BOTH ways stay out of VALUELESS_FLAGS, so their real values
   // are still captured — and still redacted when they are credentials.
