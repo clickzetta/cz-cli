@@ -11,6 +11,7 @@
 - [文件操作](filesystem.md)：Volume 路径、传输和命令边界。
 - [技能加载与外部客户端接入](skills.md)：发布期技能打包、本地 skill 加载、旧外部技能清理与 `cz-cli mcp init`。
 - [Datasource create, delete, and upload-file](datasource-manage.md) covers JSON from files or stdin, credential handling, exact delete targets, and upload filenames.
+- [Datasource list](datasource-list.md)：按工作空间过滤、`scope` 字段、被过滤的总数，以及只做校验的 tenant / instance 参数。
 - [Analytics Agent](analytics-agent.md)：服务配置、知识库与对话。
 - [Data Agent](data-agent.md)：data_engineer 提示词、skill 加载和写操作门。
 - [输出](output.md)：输出格式、错误结构和退出码。
