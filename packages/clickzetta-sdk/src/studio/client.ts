@@ -19,10 +19,12 @@ export async function studioRequest<T>(
   body: unknown,
   extraHeaders?: Record<string, string>,
   method: string = "POST",
+  transport: Pick<ClientOptions, "maxRetries"> = {},
 ) {
   // Draft and ad hoc endpoints can echo parameter values in failure responses.
   const sensitiveResponse = path === FILE_DETAIL || path === SAVE_FILE_CONFIGURATION || path === ADHOC_EXECUTE || path === RUN_DETAIL
   const opts: ClientOptions = {
+    ...transport,
     baseUrl: config.baseUrl,
     tokens: config.tokens,
     omitResponseBodyInErrors: sensitiveResponse,

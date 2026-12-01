@@ -126,7 +126,7 @@ test.each([false, true])("task execute reports both outcomes and preserves param
     expect(result.code === 0).toBe(!saveFails)
     const output = JSON.parse(result.stdout)
     expect(output.data).toEqual({
-      task_id: 123, run_id: 456, execution_status: "SUCCESS", params_saved: !saveFails,
+      task_id: 123, run_id: 456, submission_status: "submitted", execution_status: "SUCCESS", params_saved: !saveFails,
     })
     if (saveFails) expect(output.error.code).toBe("SAVE_PARAMS_FAILED")
     expect(result.commandLogs).toHaveLength(1)
@@ -162,7 +162,7 @@ test("task execute saves into the draft refreshed after polling", async () => {
     [runDetailPath]: [ok({ instanceStatus: 0 }), ok({ instanceStatus: 1 })],
   })
   expect(result.code, result.stdout + result.stderr).toBe(0)
-  expect(JSON.parse(result.stdout).data).toEqual({ task_id: 123, run_id: 456, execution_status: "SUCCESS", params_saved: true })
+  expect(JSON.parse(result.stdout).data).toEqual({ task_id: 123, run_id: 456, submission_status: "submitted", execution_status: "SUCCESS", params_saved: true })
   expect(result.adhoc).toEqual([expect.objectContaining({ dataFileContent: "SELECT 1" })])
   expect(requests.filter((path) => [detailPath, executePath, runDetailPath, savePath].includes(path)))
     .toEqual([detailPath, executePath, runDetailPath, runDetailPath, detailPath, savePath])
@@ -201,17 +201,26 @@ test.each([
   expect(result.stdout + result.stderr + result.commandLogs.join("")).not.toContain(storedValue)
 })
 
-test.each([
-  [{ instanceStatus: 1 }, "SUCCESS"],
-  [{ executeEndTime: "2026-11-27T00:00:00Z" }, "UNKNOWN"],
-] as const)("task execute without persistence preserves the result for %j", async (runDetail, status) => {
+test("task execute without persistence preserves the result for a successful run", async () => {
   const result = await runTask([
     "execute", "123", "--content", "SELECT 1", "--vc", "test-vc", "--param", "example=override",
-  ], true, false, { [runDetailPath]: [ok(runDetail)] })
+  ], true, false, { [runDetailPath]: [ok({ instanceStatus: 1 })] })
   expect(result.code, result.stdout + result.stderr).toBe(0)
-  expect(JSON.parse(result.stdout).data).toEqual({ task_id: 123, run_id: 456, execution_status: status })
+  expect(JSON.parse(result.stdout).data).toEqual({ task_id: 123, run_id: 456, submission_status: "submitted", execution_status: "SUCCESS" })
   expect(requests.filter((path) => [detailPath, executePath, runDetailPath, savePath].includes(path)))
     .toEqual([detailPath, executePath, runDetailPath])
+})
+
+test("an end timestamp without a terminal status keeps waiting instead of reporting success", async () => {
+  const result = await runTask([
+    "execute", "123", "--content", "SELECT 1", "--vc", "test-vc", "--param", "example=override",
+    "--max-wait-seconds", "0.05", "--poll-interval", "0.01",
+  ], true, false, { [runDetailPath]: ok({ executeEndTime: "2026-11-27T00:00:00Z" }) })
+  expect(result.code).toBe(1)
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    error: { code: "EXECUTE_TIMEOUT" },
+    data: { task_id: 123, run_id: 456, submission_status: "submitted", execution_status: "UNKNOWN" },
+  })
 })
 
 test("task execute without persistence stops at the first UPSTREAM_FAILED poll", async () => {
@@ -225,6 +234,7 @@ test("task execute without persistence stops at the first UPSTREAM_FAILED poll",
   expect(result.code).toBe(1)
   expect(JSON.parse(result.stdout)).toEqual({
     error: { code: "EXECUTE_FAILED", message: "Ad hoc run 456 failed. Check the run in Studio for details." },
+    data: { task_id: 123, run_id: 456, submission_status: "submitted", execution_status: "UPSTREAM_FAILED" },
   })
 })
 
