@@ -1,6 +1,14 @@
 - To regenerate the JavaScript SDK, run `./packages/sdk/js/script/build.ts`.
-- The default branch in this repo is `dev`.
-- Local `main` ref may not exist; use `dev` or `origin/dev` for diffs.
+- The default branch of this ClickZetta fork is `main` (upstream uses `dev`).
+- Use the configured remote baseline, or `origin/main`, for fork diffs.
+
+## Project docs
+
+- Start at [docs/INDEX.md](docs/INDEX.md); read only the topics needed for the task and update affected domain contracts when behavior changes.
+- Before modifying `packages/cz-cli`, `packages/clickzetta-sdk`, upstream `opencode` packages, or CI/release workflows, check the corresponding `pitfalls.md` under `docs/`.
+- Use exclusive worktrees for parallel tasks and preserve others' changes.
+- Validate against acceptance criteria, run affected package-scoped tests and `bun typecheck`, and retain actual results, failures, and unrun checks. Source changes require renewed review.
+- Write repository code, comments, documentation, commit messages, PR text, and GitHub issue/PR replies in English; preserve literal tool arguments, CLI flags, and source evidence.
 
 ## Branch Names
 

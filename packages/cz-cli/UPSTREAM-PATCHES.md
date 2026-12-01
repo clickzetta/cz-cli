@@ -37,13 +37,36 @@ Find every intrusive patch:
 rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/schema -g '!**/dist/**'
 ```
 
+## Bannered upstream files (CI-enforced)
+
+`scripts/check-upstream-patches.ts` verifies that every file listed below exists and retains the exact expected count of balanced `cz-cli change` banner blocks (including banner-carrying regression tests listed under `Verify`):
+
+- `packages/core/src/flag/flag.ts` (1 banner)
+- `packages/core/src/global.ts` (1 banner)
+- `packages/core/src/model-selection.ts` (1 banner)
+- `packages/core/src/session.ts` (1 banner)
+- `packages/core/test/global.test.ts` (1 banner)
+- `packages/core/test/model-selection.test.ts` (1 banner)
+- `packages/opencode/src/config/paths.ts` (1 banner)
+- `packages/opencode/src/provider/provider.ts` (2 banners)
+- `packages/opencode/src/server/routes/instance/httpapi/handlers/instance.ts` (1 banner)
+- `packages/opencode/src/server/routes/instance/httpapi/middleware/error.ts` (2 banners)
+- `packages/opencode/src/session/processor.ts` (1 banner)
+- `packages/schema/src/session-v1.ts` (1 banner)
+- `packages/tui/src/component/prompt/index.tsx` (3 banners)
+- `packages/tui/src/context/local.tsx` (2 banners)
+- `packages/tui/src/util/presentation.ts` (2 banners)
+- `packages/tui/test/app-lifecycle.test.tsx` (1 banner)
+- `packages/tui/test/util/presentation.test.ts` (1 banner)
+
 ---
 
 ## INTRUSIVE patches (must survive/re-apply on every re-baseline)
 
 ### 1. Global directory namespace — product-identity isolation
 
-- **File:** `packages/core/src/global.ts`
+- **File:** `packages/core/src/global.ts` (+ the upstream test that asserts the old
+  value: `packages/core/test/global.test.ts`)
 - **Marker:** `//===== cz-cli change =====` around `const app = "clickzetta"`
 - **Upstream value:** `const app = "opencode"`
 - **What/why:** `app` is opencode's on-disk product identity; it derives
@@ -58,10 +81,13 @@ rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/sche
   redirection was rejected — it leaks into every child process (LSP, git, user
   commands).
 - **History:** applied on the 1.4.7 base (as `packages/opencode/src/global/index.ts`),
-  **LOST** in the 1.17.11 re-baseline, re-applied.
+  **LOST** in the 1.17.11 re-baseline, re-applied. The test assertion was left at
+  `"opencode"` after that re-apply and was corrected in PR 149; it is now wrapped in
+  the banner so the re-baseline grep finds it.
 - **No data migration:** old `~/.config/opencode` data is not moved; users
   re-authenticate under the clickzetta dirs (matches the 1.4.7 behavior).
-- **Verify:** run cz, confirm dirs resolve under `.../clickzetta`, not `.../opencode`.
+- **Verify:** run cz, confirm dirs resolve under `.../clickzetta`, not `.../opencode`;
+  `cd packages/core && bun test test/global.test.ts`.
 
 ### 2. Home-level config dir — `~/.opencode` → `~/.clickzetta`
 
@@ -204,9 +230,10 @@ rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/sche
   `runMcpServe` ONLY — deliberately not in `applyAgentRuntimeInjection`, because
   `cz-cli serve` binds a real port and internals must not leave the machine.
 - **Verify:** `packages/cz-cli/test/mcp-error-format.test.ts` pins the rendering of both
-  shapes (with and without `detail`). End to end:
-  `CZ_MCP_ARGS='{"prompt":"hi"}' bun test/mcp-call-repro.ts` must name the real cause,
-  not a bare ref.
+  shapes (with and without `detail`), `packages/cz-cli/test/mcp-serve-injection.test.ts`
+  locks turn-error propagation, and `bun packages/cz-cli/test/mcp-serve-smoke.ts` checks
+  stdio framing; end to end, a failing `tools/call` against `cz-cli mcp serve` must name
+  the real cause, not a bare ref.
 
 ### 7. ClickZetta dynamic model discovery in the provider loader
 
@@ -443,6 +470,23 @@ rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/sche
 - **Verify:** run a gateway-backed turn against a deployment that sends `x-czgw-ratelimit-*`
   (uat-aimesh does; cn-shanghai-alicloud does not, as of 2026-09-01) and confirm the Quota
   section paints token rows.
+
+### 14. `SessionV2.list` honors `subpath`
+
+- **File:** `packages/core/src/session.ts` (`SessionV2.list`, plus the `sql` import from `drizzle-orm`).
+- **Marker:** `//======================== cz-cli change ========================` around the subpath condition.
+- **Upstream value:** `subpath` is accepted by the service and HTTP API schemas but never added to the
+  database query, so a directory-scoped listing returns sibling sessions.
+- **What/why:** adds a `WHERE path = subpath OR substr(path, 1, len + 1) = subpath || '/'` condition
+  when `project` and `subpath` are given (clickzetta/cz-cli#161, PR 164). It runs in the query, so it
+  applies before sorting and `limit`. `substr` is used instead of `LIKE` because SQLite `LIKE` is
+  ASCII case-insensitive. An empty subpath, `.` and `./` mean the whole project; `..` is not normalized.
+- **Why intrusive (no hook):** no plugin API, env flag or config reaches the `WHERE` clause. Filtering
+  after the call in `packages/cz-cli` would run after `limit`, which is the bug.
+- **History:** added in PR 164. Upstream has not fixed it as of this entry; retire the patch if a
+  re-baseline brings an upstream fix.
+- **Verify:** `cd packages/core && bun test test/session-list-subpath.test.ts`. The test lives in its own
+  file, so it survives a re-baseline and fails loudly if the fix is dropped.
 
 ## HOOK-based customizations (safe — live entirely in the cz layer)
 

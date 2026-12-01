@@ -1,12 +1,13 @@
-import { afterEach, describe, expect, mock, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { staticTokenSource } from "../src/auth/token.js"
 
 /** Every authenticated request now names its credential source explicitly. */
 const tokens = staticTokenSource({ token: "tok", instanceId: 1, userId: 2 })
 
 const fetchCalls: Array<{ url: string; init?: RequestInit }> = []
+const originalFetch = globalThis.fetch
 
-globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+const stubFetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
   fetchCalls.push({ url: String(input), init })
   return new Response(JSON.stringify({ code: 0, data: { ok: true } }), {
     status: 200,
@@ -16,10 +17,20 @@ globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => 
 
 const { requestRaw } = await import("../src/client.js")
 const { studioRequest } = await import("../src/studio/client.js")
+const { saveFlowNodeContent } = await import("../src/studio/flow.js")
 const { submitJob } = await import("../src/sql/submit.js")
+
+beforeEach(() => {
+  globalThis.fetch = stubFetch
+})
 
 afterEach(() => {
   delete process.env.CLICKZETTA_TRACEPARENT
+  globalThis.fetch = originalFetch
+})
+
+afterAll(() => {
+  globalThis.fetch = originalFetch
 })
 
 function headerValue(init: RequestInit | undefined, key: string) {
@@ -125,6 +136,53 @@ describe("traceparent propagation", () => {
     expect(writes.join("")).toContain("[debug] studioRequest: POST https://studio.invalid/ide-admin/v1/dataFileConfiguration/parseDataFileDependencyOut")
     expect(writes.join("")).toContain('"dataFileId":123')
     expect(writes.join("")).not.toContain("tok")
+  })
+
+  test("flow node saves redact all parameter lists while sending their values", async () => {
+    const values = {
+      paramValueList: [{ paramValue: "synthetic-flow-value" }],
+      inputParamValueList: [{ paramValue: "synthetic-input-value" }],
+      outputParamValueList: [{ paramValue: "synthetic-output-value" }],
+    }
+    const write = mock((_chunk: string | Uint8Array) => true)
+    const originalWrite = process.stderr.write
+    process.stderr.write = write
+    try {
+      await saveFlowNodeContent(
+        {
+          baseUrl: "https://studio.invalid",
+          tokens,
+          workspaceId: 1,
+          projectId: 2,
+          instanceName: "inst",
+          userId: 1,
+          tenantId: 2,
+          instanceId: 3,
+          workspaceName: "ws",
+          env: "dev",
+          debug: true,
+        },
+        {
+          dataFileId: 123,
+          nodeId: 456,
+          projectId: 2,
+          updateBy: "1",
+          instanceName: "inst",
+          dataFileContent: "SELECT 1",
+          ...values,
+        },
+      )
+    } finally {
+      process.stderr.write = originalWrite
+    }
+
+    expect(JSON.parse(String(fetchCalls.at(-1)?.init?.body))).toMatchObject(values)
+    const diagnostics = write.mock.calls.join("")
+    expect(diagnostics).toContain('"nodeId":456')
+    for (const [key, list] of Object.entries(values)) {
+      expect(diagnostics).toContain(`"${key}":"[redacted]"`)
+      expect(diagnostics).not.toContain(list[0]!.paramValue)
+    }
   })
 
   test("submitJob reuses the provided traceparent for request headers", async () => {

@@ -26,7 +26,8 @@ const ROUTES = {
   datasourceDelete: { method: "DELETE", path: (argv: Record<string, unknown>) => `/open/api/v1/datasources/${encodePath(argv["datasource-id"])}` },
   simpleMetricList: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/list" },
   simpleMetricCreate: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/create" },
-  simpleMetricUpdate: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/update" },
+  simpleMetricPartialUpdate: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/partialUpdate" },
+  simpleMetricUpdateDomains: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/updateDomains" },
   simpleMetricDelete: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/delete" },
   simpleMetricDetail: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/detail" },
   simpleMetricValidate: { method: "POST", path: "/open/api/v1/analytics-agent/metrics/validate" },
@@ -81,6 +82,7 @@ const ROUTES = {
   knowledgeUploadUrl: { method: "POST", path: (argv: Record<string, unknown>) => `/open/api/v1/analytics-agent/knowledge/spaces/${encodePath(argv["space-id"])}/nodes/upload-url` },
   knowledgeUploadComplete: { method: "POST", path: (argv: Record<string, unknown>) => `/open/api/v1/analytics-agent/knowledge/spaces/${encodePath(argv["space-id"])}/nodes/${encodePath(argv["node-id"])}/upload-complete` },
   sessionList: { method: "POST", path: "/open/session/list" },
+  sessionOpen: { method: "POST", path: "/open/session/open", openSessionAuth: true },
   sessionCreate: { method: "POST", path: "/open/session/safe_new", openSessionAuth: true },
   sessionDelete: { method: "POST", path: "/open/datagpt/deleteSession", openSessionAuth: true },
   sessionRun: { method: "POST", path: "/open/text2insight/query", openSessionAuth: true },
@@ -122,7 +124,7 @@ class AnalyticsBusinessError extends Error {
   }
 }
 
-function parseJsonObject(raw: string | undefined, fieldName: string): Record<string, unknown> {
+function parseJsonObject(raw: string | undefined, fieldName: string, format?: string): Record<string, unknown> {
   if (!raw) return {}
   try {
     const parsed = JSON.parse(raw)
@@ -131,7 +133,9 @@ function parseJsonObject(raw: string | undefined, fieldName: string): Record<str
     }
     return parsed as Record<string, unknown>
   } catch (err) {
-    throw new Error(`Invalid ${fieldName}: ${err instanceof Error ? err.message : String(err)}`)
+    const message = `Invalid ${fieldName}: ${err instanceof Error ? err.message : String(err)}`
+    if (format !== undefined) handledError("USAGE_ERROR", message, { format, exitCode: EXIT_USAGE_ERROR })
+    throw new Error(message)
   }
 }
 
@@ -143,7 +147,7 @@ function parseOptionalJsonObject(raw: string | undefined, fieldName: string): Re
 function validateAnswerBuilderMetricNames(dsl: Record<string, unknown>, format: string): void {
   const outputColumns = dsl.outputColumns
   if (!Array.isArray(outputColumns) || outputColumns.length === 0) {
-    handledError("USAGE_ERROR", "--content outputColumns must include at least one non-empty metricName", { format })
+    handledError("USAGE_ERROR", "--content outputColumns must include at least one non-empty metricName", { format, exitCode: EXIT_USAGE_ERROR })
   }
   const invalidIndex = (outputColumns as unknown[]).findIndex((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return true
@@ -151,7 +155,7 @@ function validateAnswerBuilderMetricNames(dsl: Record<string, unknown>, format: 
     return typeof metricName !== "string" || metricName.trim() === ""
   })
   if (invalidIndex >= 0) {
-    handledError("USAGE_ERROR", `--content outputColumns[${invalidIndex}].metricName must be non-empty`, { format })
+    handledError("USAGE_ERROR", `--content outputColumns[${invalidIndex}].metricName must be non-empty`, { format, exitCode: EXIT_USAGE_ERROR })
   }
 }
 
@@ -176,19 +180,22 @@ async function readInlineOrFile(
 
 // Resolve the answer-builder content DSL. File inputs avoid shell expansion of
 // placeholders and preserve long JSON, SQL, quotes, and newlines verbatim.
-async function resolveAnswerBuilderContent(argv: Record<string, unknown>, format: string): Promise<string> {
-  const rawContent = await readInlineOrFile(argv, "content", format)
+async function resolveAnswerBuilderContent(argv: Record<string, unknown>, format: string, fallback?: unknown): Promise<string> {
+  if (fallback !== undefined && typeof fallback !== "string") {
+    return handledError("USAGE_ERROR", "body.content must be a JSON-encoded DSL string", { format, exitCode: EXIT_USAGE_ERROR })
+  }
+  const rawContent = await readInlineOrFile(argv, "content", format) ?? (typeof fallback === "string" ? fallback : undefined)
   const sql = await readInlineOrFile(argv, "sql", format)
 
   if (rawContent === undefined && sql === undefined) {
-    handledError("USAGE_ERROR", "Provide --content (DSL JSON) or --sql.", { format })
+    handledError("USAGE_ERROR", "Provide --content (DSL JSON) or --sql.", { format, exitCode: EXIT_USAGE_ERROR })
   }
 
   let dsl: Record<string, unknown>
   try {
     dsl = rawContent ? parseJsonObject(rawContent, "--content") : {}
   } catch (err) {
-    return handledError("USAGE_ERROR", err instanceof Error ? err.message : String(err), { format })
+    return handledError("USAGE_ERROR", err instanceof Error ? err.message : String(err), { format, exitCode: EXIT_USAGE_ERROR })
   }
   if (sql !== undefined) dsl.sql = sql
   validateAnswerBuilderMetricNames(dsl, format)
@@ -196,7 +203,7 @@ async function resolveAnswerBuilderContent(argv: Record<string, unknown>, format
 }
 
 async function resolveAnswerBuilderBody(argv: Record<string, unknown>, format: string): Promise<Record<string, unknown>> {
-  return parseJsonObject(await readInlineOrFile(argv, "body", format), argv["body-file"] === undefined ? "--body" : "--body-file")
+  return parseJsonObject(await readInlineOrFile(argv, "body", format), argv["body-file"] === undefined ? "--body" : "--body-file", format)
 }
 
 // Syntax reference shown in the epilogue of answer-builder create/validate.
@@ -342,6 +349,16 @@ function optionalPositiveIntegerJsonArray(raw: string | undefined, optionName: s
   return optionalPositiveIntegerArray(parsed, optionName, format)
 }
 
+// Resource bindings distinguish omission (retain/default) from [] (unbound).
+function resourceDomainIds(value: unknown, format: string): number[] | null | undefined {
+  if (value === undefined || value === null) return value
+  const parsed = typeof value === "string" ? parseJsonArray(value, "--domain-ids", format) : value
+  if (!Array.isArray(parsed) || parsed.some((id) => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)) {
+    return handledError("USAGE_ERROR", "--domain-ids (body.domainIds) must be a JSON array of positive integers", { format, exitCode: EXIT_USAGE_ERROR })
+  }
+  return parsed
+}
+
 function requiredPositiveIntegerJsonArray(raw: string | undefined, optionName: string, format: string): number[] {
   if (raw === undefined || raw.trim() === "") {
     handledError("USAGE_ERROR", `${optionName} is required and must be a JSON array of positive integers`, {
@@ -422,7 +439,7 @@ function resolveSessionCreateTitle(
   )
 }
 
-function parseJsonArray(raw: string | undefined, fieldName: string): unknown[] | undefined {
+function parseJsonArray(raw: string | undefined, fieldName: string, format?: string): unknown[] | undefined {
   if (!raw) return undefined
   try {
     const parsed = JSON.parse(raw)
@@ -431,15 +448,17 @@ function parseJsonArray(raw: string | undefined, fieldName: string): unknown[] |
     }
     return parsed
   } catch (err) {
-    throw new Error(`Invalid ${fieldName}: ${err instanceof Error ? err.message : String(err)}`)
+    const message = `Invalid ${fieldName}: ${err instanceof Error ? err.message : String(err)}`
+    if (format !== undefined) handledError("USAGE_ERROR", message, { format, exitCode: EXIT_USAGE_ERROR })
+    throw new Error(message)
   }
 }
 
-function parseStringList(raw: unknown, fieldName: string): string[] | undefined {
+function parseStringList(raw: unknown, fieldName: string, allowEmpty = false): string[] | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined
   if (Array.isArray(raw)) {
     const values = raw.flatMap((item) => parseStringList(item, fieldName) ?? [])
-    return values.length > 0 ? values : undefined
+    return values.length > 0 || (allowEmpty && raw.length === 0) ? values : undefined
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim()
@@ -447,7 +466,7 @@ function parseStringList(raw: unknown, fieldName: string): string[] | undefined 
     if (trimmed.startsWith("[")) {
       const parsed = parseJsonArray(trimmed, fieldName)
       const values = (parsed ?? []).map((item) => String(item).trim()).filter(Boolean)
-      return values.length > 0 ? values : undefined
+      return values.length > 0 || (allowEmpty && parsed?.length === 0) ? values : undefined
     }
     const values = trimmed.split(",").map((item) => item.trim()).filter(Boolean)
     return values.length > 0 ? values : undefined
@@ -516,8 +535,11 @@ function validateAnalyticsNames(route: AnalyticsRoute, body: Record<string, unkn
     body.name = requiredName(body.name, "--name / body.name", format)
     return
   }
-  if ([ROUTES.simpleMetricCreate, ROUTES.simpleMetricUpdate, ROUTES.simpleMetricValidate].some((candidate) => candidate === route)) {
-    body.tableName = requiredName(body.tableName, "--table-name / body.tableName", format)
+  if ([ROUTES.simpleMetricCreate, ROUTES.simpleMetricPartialUpdate, ROUTES.simpleMetricValidate].some((candidate) => candidate === route)) {
+    if (route !== ROUTES.simpleMetricPartialUpdate || body.tableName != null) {
+      body.tableName = requiredName(body.tableName, "--table-name / body.tableName", format)
+    }
+    if (route === ROUTES.simpleMetricPartialUpdate && body.names == null) return
     if (!Array.isArray(body.names) || body.names.length === 0) {
       handledError("USAGE_ERROR", "--name / body.names must contain at least one non-empty name", { format, exitCode: EXIT_USAGE_ERROR })
     }
@@ -525,7 +547,9 @@ function validateAnalyticsNames(route: AnalyticsRoute, body: Record<string, unkn
     return
   }
   if ([ROUTES.answerBuilderCreate, ROUTES.answerBuilderUpdate, ROUTES.answerBuilderValidate].some((candidate) => candidate === route)) {
-    body.analysisName = requiredName(body.analysisName, "--analysis-name / body.analysisName", format)
+    if (route !== ROUTES.answerBuilderUpdate || body.analysisName != null) {
+      body.analysisName = requiredName(body.analysisName, "--analysis-name / body.analysisName", format)
+    }
   }
   if (route === ROUTES.datasetUpdate && Object.hasOwn(body, "displayName")) {
     body.displayName = requiredName(body.displayName, "--name / body.displayName", format)
@@ -579,6 +603,54 @@ function parseJoinFlag(raw: string): Record<string, unknown> {
     joinAttrCode: rightSide.attrCode,
     relation,
   }
+}
+
+function reportJoinApply(response: unknown, requestedCount: number, format: string, timeMs: number) {
+  const data = response && typeof response === "object" && !Array.isArray(response)
+    ? response as Record<string, unknown>
+    : {}
+  const summary = { ...data, requestedCount }
+  // Older servers do not return per-item results. Do not invent applied counts.
+  if (data.results === undefined) {
+    success({ ...summary, status: "unverified" }, {
+      format, timeMs,
+      aiMessage: "Server did not return per-item results. Verify with analytics-agent domain joins list --domain-id <id>.",
+    })
+    return
+  }
+  const results = Array.isArray(data.results) ? data.results : []
+  const valid = Array.isArray(data.results) && results.length === requestedCount
+    && results.every((result: unknown) => {
+      if (!result || typeof result !== "object") return false
+      const item = result as Record<string, unknown>
+      return typeof item.index === "number" && Number.isInteger(item.index)
+        && item.index >= 0 && item.index < requestedCount
+        && ["applied", "already_exists", "rejected"].includes(String(item.status))
+    })
+    && new Set(results.map((item) => item.index)).size === requestedCount
+  if (!valid) {
+    error("JOIN_APPLY_RESULT_MISMATCH", "Server results do not cover every submitted join exactly once with a recognized status. Verify with domain joins list before retrying.", {
+      format, extra: { data: { ...summary, status: "unverified" }, time_ms: timeMs },
+    })
+    return
+  }
+  const appliedCount = results.filter((item) => item.status === "applied").length
+  const alreadyExistsCount = results.filter((item) => item.status === "already_exists").length
+  const rejectedCount = results.filter((item) => item.status === "rejected").length
+  const counts = { ...summary, appliedCount, alreadyExistsCount, rejectedCount }
+  if (data.submittedCount !== undefined && data.submittedCount !== appliedCount) {
+    error("JOIN_APPLY_RESULT_MISMATCH", "Server submittedCount does not match the number of applied results. Verify with domain joins list before retrying.", {
+      format, extra: { data: { ...counts, status: "unverified" }, time_ms: timeMs },
+    })
+    return
+  }
+  if (rejectedCount > 0) {
+    error("JOIN_APPLY_REJECTED", `${rejectedCount} of ${requestedCount} joins rejected; ${appliedCount} applied, ${alreadyExistsCount} already existed. See data.results for indexes and reasons. Successful joins are not rolled back.`, {
+      format, extra: { data: { ...counts, status: "partial_failure" }, time_ms: timeMs },
+    })
+    return
+  }
+  success({ ...counts, status: "ok" }, { format, timeMs })
 }
 
 function parseLooseJsonValue(raw: string): unknown {
@@ -1184,6 +1256,29 @@ function isTerminalResponse(payload: unknown): boolean {
   return ["finish", "finish_stop", "error"].includes(latestResponseDataType(payload))
 }
 
+// A deadline that elapses before a finish/error response is a failure, not an answer.
+// Only the last response's dataType is echoed; the payload itself may carry model output.
+function pollTimeoutError(
+  timeoutMs: number,
+  payload: unknown,
+  resume: Record<string, unknown>,
+  format: string | undefined,
+): [string, string, { format: string | undefined; extra: Record<string, unknown> }] {
+  const lastDataType = latestResponseDataType(payload)
+  return [
+    "ANALYTICS_POLL_TIMEOUT",
+    `Analytics Agent did not reach a terminal response within ${timeoutMs} ms`,
+    {
+      format,
+      extra: {
+        timeout_ms: timeoutMs,
+        last_data_type: lastDataType || null,
+        ...(resume.questionId !== undefined ? { questionId: resume.questionId } : {}),
+      },
+    },
+  ]
+}
+
 function extractModelMessage(entry: unknown): string | undefined {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined
   const e = entry as Record<string, unknown>
@@ -1331,6 +1426,11 @@ async function executeSessionRunCommand(
       error(pollErr.code, pollErr.message, { format })
       return
     }
+    if (!isTerminalResponse(payload)) {
+      logOperation(name, { ok: false, timeMs: Date.now() - t0 })
+      error(...pollTimeoutError(timeoutMs, payload, { questionId }, format))
+      return
+    }
     logOperation(name, { ok: true, timeMs: Date.now() - t0 })
     const guidancePayload = payload && typeof payload === "object" && !Array.isArray(payload)
       ? { ...(payload as Record<string, unknown>), ai_message: SESSION_SERIAL_CONCURRENCY_WARNING }
@@ -1360,65 +1460,8 @@ async function executeSessionRunCommand(
   }
 }
 
-function domainIdsFromObject(value: unknown): number[] | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
-  const item = value as Record<string, unknown>
-  const direct = numberArray(item.domainIds)
-  if (direct && direct.length > 0) return direct
-  const domains = item.domains
-  if (!Array.isArray(domains)) return undefined
-  const ids = domains
-    .map((domain) => {
-      if (!domain || typeof domain !== "object" || Array.isArray(domain)) return undefined
-      const raw = (domain as Record<string, unknown>).id ?? (domain as Record<string, unknown>).domainId
-      return numberValue(raw)
-    })
-    .filter((id): id is number => id !== undefined)
-  return ids.length > 0 ? ids : undefined
-}
-
 function shouldFallbackStatusCommand(err: { code: string; message: string }): boolean {
   return /not found/i.test(err.message) || /不存在/.test(err.message)
-}
-
-function buildMetricUpdateBodyFromDetail(detail: unknown, status: "ENABLE" | "DISABLE"): Record<string, unknown> | null {
-  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null
-  const item = detail as Record<string, unknown>
-  const domainIds = domainIdsFromObject(item)
-  if (!domainIds || domainIds.length === 0) return null
-  const names = stringArray(item.names) ?? (typeof item.name === "string" ? [item.name] : undefined)
-  if (!names || names.length === 0) return null
-  return mergeBody({}, {
-    id: item.id,
-    datasourceId: item.datasourceId,
-    tableName: item.tableName,
-    names,
-    aggExpr: item.aggExpr,
-    alias: stringArray(item.alias),
-    description: item.description,
-    domainIds,
-    ext: item.ext,
-    status,
-  })
-}
-
-function buildAnswerBuilderUpdateBodyFromDetail(detail: unknown, status: "ENABLE" | "DISABLE"): Record<string, unknown> | null {
-  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null
-  const item = detail as Record<string, unknown>
-  const domainIds = domainIdsFromObject(item)
-  if (!domainIds || domainIds.length === 0) return null
-  if (typeof item.analysisName !== "string" || item.analysisName.trim() === "") return null
-  if (item.datasourceId === undefined || typeof item.content !== "string" || item.content.trim() === "") return null
-  return mergeBody({}, {
-    id: item.id,
-    analysisName: item.analysisName,
-    analysisDesc: item.analysisDesc,
-    datasourceId: item.datasourceId,
-    domainIds,
-    content: item.content,
-    extObj: item.extObj,
-    status,
-  })
 }
 
 async function executeStatusCommandWithUpdateFallback(
@@ -1426,10 +1469,8 @@ async function executeStatusCommandWithUpdateFallback(
   argv: Record<string, unknown>,
   primaryRoute: AnalyticsRoute,
   primaryBody: Record<string, unknown>,
-  detailRoute: AnalyticsRoute,
-  detailBody: Record<string, unknown>,
   updateRoute: AnalyticsRoute,
-  buildUpdateBody: (detail: unknown) => Record<string, unknown> | null,
+  updateBody: Record<string, unknown>,
 ): Promise<void> {
   const format = typeof argv.format === "string" ? argv.format : "json"
   const t0 = Date.now()
@@ -1450,22 +1491,9 @@ async function executeStatusCommandWithUpdateFallback(
       }
     } catch (err) {
       if (!(err instanceof AnalyticsHttpError)) throw err
-      if ((err.request.status ?? 0) < 500) throw err
+      if ((err.request.status ?? 0) < 500 && ![404, 405].includes(err.request.status ?? 0)) throw err
     }
 
-    const detailPayload = await requestAnalytics(argv, detailRoute, detailBody, {}, ctx)
-    const detailErr = extractBusinessError(detailPayload)
-    if (detailErr) {
-      logOperation(name, { ok: false, timeMs: Date.now() - t0 })
-      error(detailErr.code, detailErr.message, { format })
-      return
-    }
-    const updateBody = buildUpdateBody(unwrapResponse(detailPayload))
-    if (!updateBody) {
-      logOperation(name, { ok: false, timeMs: Date.now() - t0 })
-      error("ANALYTICS_AGENT_ERROR", `${name} fallback could not build update payload from detail response`, { format })
-      return
-    }
     const updatePayload = await requestAnalytics(argv, updateRoute, updateBody, {}, ctx)
     const updateErr = extractBusinessError(updatePayload)
     if (updateErr) {
@@ -1547,18 +1575,14 @@ function extractBatchTargets(data: unknown, nameKey: string): BatchTargetItem[] 
   return targets
 }
 
-// Per-item status change that throws on failure (for batch use), mirroring the
-// single-item disable's primary→detail→update fallback: some ids reject the
-// direct enable/disable endpoint and must be flipped via a full update payload.
+// Partial updates preserve definitions and bindings, including unbound resources.
 async function applyStatusChangeWithFallback(
   argv: Record<string, unknown>,
   id: number,
   status: "ENABLE" | "DISABLE",
   ctx: ResolvedContext,
   primaryRoute: AnalyticsRoute,
-  detailRoute: AnalyticsRoute,
   updateRoute: AnalyticsRoute,
-  buildUpdateBody: (detail: unknown, status: "ENABLE" | "DISABLE") => Record<string, unknown> | null,
 ): Promise<void> {
   const body = { id }
   try {
@@ -1566,15 +1590,11 @@ async function applyStatusChangeWithFallback(
     return
   } catch (err) {
     const isNotFound = err instanceof AnalyticsBusinessError && shouldFallbackStatusCommand(err)
-    const isServerErr = err instanceof AnalyticsHttpError && (err.request.status ?? 0) >= 500
+    const isServerErr = err instanceof AnalyticsHttpError
+      && ((err.request.status ?? 0) >= 500 || [404, 405].includes(err.request.status ?? 0))
     if (!isNotFound && !isServerErr) throw err
   }
-  const detail = await requestAnalyticsData(argv, detailRoute, body, {}, ctx)
-  const updateBody = buildUpdateBody(detail, status)
-  if (!updateBody) {
-    throw new AnalyticsBusinessError("ANALYTICS_AGENT_ERROR", `could not build update payload for id ${id}`)
-  }
-  await requestAnalyticsData(argv, updateRoute, updateBody, {}, ctx)
+  await requestAnalyticsData(argv, updateRoute, { id, status }, {}, ctx)
 }
 
 async function runBatchStatusChange(
@@ -1698,6 +1718,78 @@ async function fetchAllDatasetsInDomain(
   return all
 }
 
+// Resolve against registered datasets, not a guessed view prefix: shared schemas
+// use physical tables and system views can live in a different workspace.
+async function resolveDatasetTable(
+  argv: Record<string, unknown>,
+  tableName: string,
+  filters: Record<string, unknown>,
+  ctx: ResolvedContext,
+): Promise<Record<string, unknown>> {
+  const normalize = (value: string) => value.replace(/`/g, "").trim().toLowerCase()
+  const input = normalize(tableName)
+  const config = resolveConnectionConfig(argv)
+  const workspace = normalize(config.workspace || "")
+  const schema = normalize(config.schema || "")
+  const datasets = new Map<string, Record<string, unknown>>()
+  const pageSize = 200
+  for (let pageNum = 1; pageNum <= 1000; pageNum++) {
+    const payload = await requestAnalytics(argv, ROUTES.datasetList, { ...filters, pageNum, pageSize }, {}, ctx)
+    const bizErr = extractBusinessError(payload)
+    if (bizErr) throw new AnalyticsBusinessError(bizErr.code, bizErr.message)
+    const data = unwrapResponse(payload)
+    if (!Array.isArray(data)) throw new Error("Invalid dataset list response while resolving --table-name")
+    const before = datasets.size
+    for (const item of data) {
+      if (!item || typeof item !== "object" || typeof item.tableName !== "string") continue
+      datasets.set(String(item.datasetId ?? item.id ?? `${item.sourceId}:${item.tableName}`), item)
+    }
+    const page = extractPageInfo(payload)
+    if (page ? !page.has_more : data.length < pageSize) break
+    if (datasets.size === before || pageNum === 1000) {
+      throw new Error("Dataset pagination did not complete; use --dataset-id or narrow --datasource-id instead")
+    }
+  }
+  const names = (dataset: Record<string, unknown>) => [dataset.tableName, dataset.physicalTable]
+    .filter((name): name is string => typeof name === "string" && name.trim() !== "")
+    .map(normalize)
+  const all = [...datasets.values()].filter((dataset) => filters.sourceId === undefined
+    || String(dataset.sourceId) === String(filters.sourceId))
+  const inScope = (dataset: Record<string, unknown>) => {
+    const qualified = names(dataset).find((name) => name.split(".").length === 3)
+    const parts = qualified?.split(".")
+    return (!workspace || !parts || parts[0] === workspace) && (!schema || !parts || parts[1] === schema)
+  }
+  const exact = input.split(".").length === 3
+    ? all.filter((dataset) => normalize(String(dataset.tableName)) === input)
+    : []
+  if (exact.length === 1) return exact[0]!
+  const requested = input.split(".")
+  const matches = exact.length ? exact : all.filter((dataset) => names(dataset).some((name) => {
+    if (name === input) return input.includes(".") || inScope(dataset)
+    const parts = name.split(".")
+    if (requested.length > 3) return false
+    const leaf = parts.at(-1)!
+    if (requested.at(-1) !== leaf && requested.at(-1) !== leaf.replace(/^v_gpt_/, "")) return false
+    if (requested.length === 3) return parts.length === 3 && parts[0] === requested[0] && parts[1] === requested[1]
+    if (requested.length === 2 && parts.at(-2) !== requested[0]) return false
+    if (workspace && parts.length === 3 && parts[0] !== workspace) return false
+    if (schema && requested.length === 1 && parts.length >= 2 && parts.at(-2) !== schema) return false
+    return true
+  }))
+  if (matches.length === 1) return matches[0]!
+  const candidates = matches.length ? matches : all.filter((dataset) => names(dataset).some((name) =>
+    name.split(".").at(-1)!.replace(/^v_gpt_/, "") === input.split(".").at(-1)!.replace(/^v_gpt_/, ""),
+  ))
+  const paths = candidates.map((dataset) => `${dataset.tableName} (datasource ${dataset.sourceId ?? "unknown"}, dataset ${dataset.datasetId ?? dataset.id ?? "unknown"})`)
+  throw new AnalyticsBusinessError(
+    matches.length ? "AMBIGUOUS_DATASET" : "DATASET_NOT_FOUND",
+    matches.length
+      ? `Ambiguous --table-name '${tableName}'. Specify --datasource-id and/or a full table path. Candidates: ${paths.join(", ")}`
+      : `Dataset not found for --table-name '${tableName}' in the selected datasource/workspace/schema.${paths.length ? ` Did you mean: ${paths.join(", ")}?` : " List datasets and use the registered tableName or check the active profile."}`,
+  )
+}
+
 // Update a dataset's display name and/or description through the open dataset
 // API. The list step verifies the dataset belongs to the requested domain; the
 // open update endpoint supports partial updates, so only changed fields are sent.
@@ -1705,6 +1797,9 @@ async function runTableUpdate(argv: Record<string, unknown>): Promise<void> {
   const format = typeof argv.format === "string" ? argv.format : "json"
   const t0 = Date.now()
   const datasetId = positiveIntegerValue(argv["dataset-id"], "--dataset-id", format)
+  if (datasetId === undefined && !trimmedString(argv["table-name"])) {
+    handledError("USAGE_ERROR", "Provide --dataset-id or --table-name", { format, exitCode: EXIT_USAGE_ERROR })
+  }
   const domainId = requiredPositiveIntegerValue(argv["domain-id"], "--domain-id", format)
   const hasName = typeof argv.name === "string"
   const hasDesc = typeof argv.description === "string"
@@ -1718,13 +1813,14 @@ async function runTableUpdate(argv: Record<string, unknown>): Promise<void> {
   }
   try {
     const ctx = await resolveAnalyticsContext(argv)
-    const items = await fetchAllDatasetsInDomain(argv, domainId, ctx)
-    const current = items.find((d) => String(d.datasetId) === String(datasetId))
+    const current = datasetId === undefined
+      ? await resolveDatasetTable(argv, String(argv["table-name"]), { domainIds: [domainId], sourceId: argv["datasource-id"] }, ctx)
+      : (await fetchAllDatasetsInDomain(argv, domainId, ctx)).find((d) => String(d.datasetId) === String(datasetId))
     if (!current) {
       error("ANALYTICS_AGENT_ERROR", `dataset ${datasetId} not found in domain ${domainId}`, { format })
       return
     }
-    const body: Record<string, unknown> = { datasetId }
+    const body: Record<string, unknown> = { datasetId: current.datasetId ?? current.id }
     if (hasName) body.displayName = (argv.name as string).trim()
     if (hasDesc) body.description = argv.description
     const updated = await requestAnalyticsData(argv, ROUTES.datasetUpdate, body, {}, ctx)
@@ -1740,6 +1836,64 @@ async function runTableUpdate(argv: Record<string, unknown>): Promise<void> {
   }
 }
 
+async function executeSessionQuestionsCommand(argv: Record<string, unknown>): Promise<void> {
+  const name = "analytics-agent session questions"
+  const format = typeof argv.format === "string" ? argv.format : "json"
+  const t0 = Date.now()
+  try {
+    const sessionId = requiredPositiveIntegerValue(argv["session-id"], "--session-id", format)
+    // The full-session endpoint avoids relying on openPaged.hasMore, which is
+    // not populated by the current backend. Do not silently return one page.
+    const payload = await requestAnalytics(argv, ROUTES.sessionOpen, { sessionId })
+    const bizErr = extractBusinessError(payload)
+    if (bizErr) throw new AnalyticsBusinessError(bizErr.code, bizErr.message)
+    const data = payload && typeof payload === "object" && !Array.isArray(payload)
+      ? "data" in payload ? payload.data : "sessionId" in payload ? payload : undefined
+      : payload
+    // The backend also returns no data for another user's private session.
+    // It cannot tell us whether that session is missing or inaccessible.
+    if (data === undefined || data === null) {
+      throw new AnalyticsBusinessError("SESSION_NOT_FOUND_OR_FORBIDDEN", `Session ${sessionId} does not exist or the current account cannot access it.`)
+    }
+    if (typeof data !== "object" || Array.isArray(data) || !("sessionId" in data) || String(data.sessionId) !== String(sessionId)) {
+      throw new Error("Invalid session response: expected the requested session and its questions")
+    }
+    if ("deleted" in data && data.deleted === true) {
+      throw new AnalyticsBusinessError("SESSION_DELETED", `Session ${sessionId} has been deleted.`)
+    }
+    if (!("questions" in data) || !Array.isArray(data.questions)) {
+      throw new Error("Invalid session response: expected a questions array")
+    }
+    const questions = data.questions.map((question: unknown) => {
+      if (!question || typeof question !== "object" || Array.isArray(question)
+        || !("questionId" in question) || !("questionText" in question)) {
+        throw new Error("Invalid session response: expected questionId and questionText for each question")
+      }
+      if (argv["include-answers"]) return question
+      return {
+        questionId: question.questionId,
+        questionText: question.questionText,
+        ...("createTime" in question ? { createTime: question.createTime } : {}),
+      }
+    })
+    logOperation(name, { ok: true, timeMs: Date.now() - t0 })
+    success({ ...data, questions, totalCount: questions.length, hasMore: false }, {
+      format,
+      rowsKey: "questions",
+      timeMs: Date.now() - t0,
+      extra: { count: questions.length },
+      aiMessage: questions.length === 0 ? `Session ${sessionId} has no questions.` : undefined,
+    })
+  } catch (err) {
+    logOperation(name, { ok: false, timeMs: Date.now() - t0 })
+    if (isHandledCliError(err)) return
+    error(err instanceof AnalyticsBusinessError ? err.code : "ANALYTICS_AGENT_ERROR", err instanceof Error ? err.message : String(err), {
+      format,
+      ...(err instanceof AnalyticsHttpError ? { extra: { request: err.request } } : {}),
+    })
+  }
+}
+
 async function executeAnalyticsCommand(
   name: string,
   argv: Record<string, unknown>,
@@ -1751,7 +1905,24 @@ async function executeAnalyticsCommand(
   const format = typeof argv.format === "string" ? argv.format : "json"
   const t0 = Date.now()
   try {
-    const payload = await requestAnalytics(argv, route, body, query)
+    validateAnalyticsIdArgs(argv, format)
+    validateAnalyticsNames(route, body, format)
+    const resolvesTable = [ROUTES.simpleMetricCreate, ROUTES.simpleMetricPartialUpdate, ROUTES.simpleMetricValidate, ROUTES.simpleMetricList].some((item) => item === route)
+      && typeof body.tableName === "string" && body.tableName.trim() !== ""
+    const resolvesDataset = route === ROUTES.datasetDetail && query.datasetId === undefined && typeof query.tableName === "string"
+    const ctx = resolvesTable || resolvesDataset ? await resolveAnalyticsContext(argv) : undefined
+    const currentMetric = resolvesTable && route === ROUTES.simpleMetricPartialUpdate && (body.datasourceId === undefined || body.datasourceId === null)
+      ? await requestAnalyticsData(argv, ROUTES.simpleMetricDetail, { id: body.id }, {}, ctx) as Record<string, unknown>
+      : undefined
+    const dataset = resolvesTable || resolvesDataset
+      ? await resolveDatasetTable(argv, String(resolvesDataset ? query.tableName : body.tableName), {
+        sourceId: resolvesDataset ? query.datasourceId : body.datasourceId ?? currentMetric?.datasourceId,
+        domainIds: resolvesDataset ? query.domainIds : body.domainIds ?? currentMetric?.domainIds,
+      }, ctx!)
+      : undefined
+    const payload = await requestAnalytics(argv, route, dataset && resolvesTable
+      ? { ...body, tableName: dataset.tableName, datasourceId: body.datasourceId ?? currentMetric?.datasourceId ?? dataset.sourceId }
+      : body, resolvesDataset && dataset ? { datasetId: dataset.datasetId ?? dataset.id } : query, ctx)
     const bizErr = extractBusinessError(payload)
     if (bizErr) {
       logOperation(name, { ok: false, timeMs: Date.now() - t0 })
@@ -1774,7 +1945,7 @@ async function executeAnalyticsCommand(
   } catch (err) {
     logOperation(name, { ok: false, timeMs: Date.now() - t0 })
     if (isHandledCliError(err)) return
-    error("ANALYTICS_AGENT_ERROR", err instanceof Error ? err.message : String(err), {
+    error(err instanceof AnalyticsBusinessError ? err.code : "ANALYTICS_AGENT_ERROR", err instanceof Error ? err.message : String(err), {
       format,
       ...(err instanceof AnalyticsHttpError ? { extra: { request: err.request } } : {}),
     })
@@ -2127,6 +2298,11 @@ async function executeAnalyticsPollCommand(
       if (isTerminalResponse(payload) || Date.now() >= deadline) break
       await Bun.sleep(intervalMs)
     } while (true)
+    if (!isTerminalResponse(payload)) {
+      logOperation(name, { ok: false, timeMs: Date.now() - t0 })
+      error(...pollTimeoutError(timeoutMs, payload, body, format))
+      return
+    }
     logOperation(name, { ok: true, timeMs: Date.now() - t0 })
     const summary = extractSummaryString(payload) ?? extractFinalSummary(payload)
     if (summary) {
@@ -2310,20 +2486,23 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
           )
           .command(
             "update <datasource-id>",
-            "Update datasource",
+            "Partially update a datasource; omitted connection fields are retained",
             (y) =>
               y
                 .positional("datasource-id", { type: "number", demandOption: true, describe: "Datasource ID" })
                 .option("name", { type: "string", describe: "Datasource name" })
                 .option("type", { type: "string", describe: "Datasource type" })
-                .option("connection", { type: "string", describe: "Datasource connection JSON object" })
+                .option("connection", { type: "string", describe: "Connection field patch; omitted connection fields and credentials are retained" })
                 .option("validate-only", { type: "boolean", describe: "Validate connection without updating datasource" })
-                .option("body", { type: "string", describe: "Full request body as JSON object" }),
+                .option("body", { type: "string", describe: "Patch request body as JSON object" })
+                .example("cz-cli analytics-agent datasource update 8 --name renamed", "只改名称，保留连接和凭据。")
+                .example("cz-cli analytics-agent datasource update 8 --connection '{\"host\":\"new-host\"}' --validate-only", "使用合并后的配置验证连接，不保存修改。"),
             async (argv) => {
-              const body = mergeBody(parseJsonObject(argv.body, "--body"), {
+              const format = typeof argv.format === "string" ? argv.format : "json"
+              const body = mergeBody(parseJsonObject(argv.body, "--body", format), {
                 name: argv.name,
                 type: argv.type,
-                connection: parseOptionalJsonObject(argv.connection, "--connection"),
+                connection: argv.connection === undefined ? undefined : parseJsonObject(argv.connection, "--connection", format),
                 validateOnly: argv["validate-only"],
               })
               await executeAnalyticsCommand("analytics-agent datasource update", argv as Record<string, unknown>, ROUTES.datasourceUpdate, body)
@@ -2434,7 +2613,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
           )
           .command(
             "update <domain-id>",
-            "Update domain",
+            "Partially update a domain; omitted fields retain their values",
             (y) =>
               y
                 .positional("domain-id", { type: "number", demandOption: true, describe: "Domain ID" })
@@ -2445,11 +2624,12 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 .option("body", { type: "string", describe: "Full request body as JSON object" })
                 .example("cz-cli analytics-agent domain update 27 --sample-questions '[\"Q1\"]'", "Update a domain's sample questions"),
             async (argv) => {
-              const body = mergeBody(parseJsonObject(argv.body, "--body"), {
+              const format = typeof argv.format === "string" ? argv.format : "json"
+              const body = mergeBody(parseJsonObject(argv.body, "--body", format), {
                 name: argv.name,
                 description: argv.description,
                 datasourceId: argv["datasource-id"],
-                sampleQuestions: parseJsonArray(argv["sample-questions"], "--sample-questions"),
+                sampleQuestions: parseJsonArray(argv["sample-questions"], "--sample-questions", format),
               })
               await executeAnalyticsCommand("analytics-agent domain update", argv as Record<string, unknown>, ROUTES.domainUpdate, body)
             },
@@ -2667,6 +2847,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 (y) =>
                   y.option("join", {
                     type: "string",
+                    array: true,
                     demandOption: true,
                     describe:
                       "Join format: ID:TABLE.COLUMN=JOIN_ID:JOIN_TABLE.JOIN_COLUMN@RELATION. Read ID/table pairs from 'domain detail <domainId> --with-tables'. Never infer table names. Relation: n:1, 1:1, or 1:n. May be repeated.",
@@ -2681,6 +2862,9 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                     "  3. Copy tableName exactly. Never use physicalTable/displayName or reconstruct it.",
                     "     Never add v_gpt_.",
                     "  4. If either pair cannot be verified, do not apply and do not retry with guessed values.",
+                    "Repeat --join for multiple relation strings; JSON values are not accepted.",
+                    "submittedCount counts new joins only; already-existing joins are counted separately.",
+                    "The server may swap the sides and invert n:1/1:n to normalize an equivalent relation.",
                     "",
                     "Example (replace every value with one verified table/column pair):",
                     "  cz-cli analytics-agent domain joins apply --domain-id 27 \\",
@@ -2694,7 +2878,13 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                   const rawJoins = Array.isArray(argv["join"]) ? argv["join"] : [argv["join"]]
                   let joinRelations: Record<string, unknown>[]
                   try {
-                    joinRelations = (rawJoins as string[]).map((r) => parseJoinFlag(r))
+                    joinRelations = rawJoins.map((raw, index) => {
+                      try {
+                        return parseJoinFlag(String(raw))
+                      } catch (err) {
+                        throw new Error(`--join item ${index + 1}: ${err instanceof Error ? err.message : String(err)}`)
+                      }
+                    })
                   } catch (err) {
                     error("USAGE_ERROR", err instanceof Error ? err.message : String(err), { format })
                     return
@@ -2705,7 +2895,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                     const bizErr = extractBusinessError(payload)
                     if (bizErr) { error(bizErr.code, bizErr.message, { format }); return }
                     const responseData = payload && typeof payload === "object" ? (payload as Record<string, unknown>).data : undefined
-                    success(responseData ?? { submittedCount: joinRelations.length, status: "ok" }, { format, timeMs: Date.now() - t0 })
+                    reportJoinApply(responseData, joinRelations.length, format, Date.now() - t0)
                   } catch (err) {
                     if (isHandledCliError(err)) return
                     error("ANALYTICS_AGENT_ERROR", err instanceof Error ? err.message : String(err), {
@@ -2718,7 +2908,47 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
           })
         return commandGroup(domain, "analytics-agent domain")
       })
-      .command("table", "Manage Analytics Agent table semantics", (table) => {
+      .command(["table", "dataset"], "Manage Analytics Agent datasets and table semantics", (table) => {
+        table.command(
+          "list",
+          "List registered datasets with their canonical table names",
+          (y) => y
+            .option("datasource-id", { type: "number", describe: "Datasource ID" })
+            .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array" })
+            .option("page-num", { type: "number", describe: "Page number" })
+            .option("page-size", { type: "number", describe: "Page size" }),
+          async (argv) => {
+            const format = typeof argv.format === "string" ? argv.format : "json"
+            const domainIds = resourceDomainIds(argv["domain-ids"], format)
+            await executeAnalyticsCommand("analytics-agent dataset list", argv as Record<string, unknown>, ROUTES.datasetList, {
+              sourceId: argv["datasource-id"], domainIds, pageNum: argv["page-num"], pageSize: argv["page-size"],
+            })
+          },
+        )
+        table.command(
+          "detail",
+          "Show a dataset by ID or resolve its table name in the current workspace/schema",
+          (y) => y
+            .option("dataset-id", { type: "number", describe: "Dataset ID" })
+            .option("table-name", { type: "string", describe: "Registered name or physical table name; short names are resolved from dataset metadata" })
+            .option("datasource-id", { type: "number", describe: "Datasource ID to restrict name resolution" })
+            .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array" })
+            .conflicts("dataset-id", "table-name"),
+          async (argv) => {
+            const format = typeof argv.format === "string" ? argv.format : "json"
+            const datasetId = positiveIntegerValue(argv["dataset-id"], "--dataset-id", format)
+            const domainIds = resourceDomainIds(argv["domain-ids"], format)
+            if (datasetId === undefined && !trimmedString(argv["table-name"])) {
+              handledError("USAGE_ERROR", "Provide --dataset-id or --table-name", { format, exitCode: EXIT_USAGE_ERROR })
+            }
+            await executeAnalyticsCommand("analytics-agent dataset detail", argv as Record<string, unknown>, ROUTES.datasetDetail, {}, {
+              datasetId,
+              tableName: argv["table-name"],
+              datasourceId: argv["datasource-id"],
+              domainIds,
+            })
+          },
+        )
         table.command("semantics", "Manage dataset column semantics", (semantics) => {
           semantics
             .command(
@@ -2858,19 +3088,23 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
         })
         table.command(
           "update",
-          "Update a dataset in one domain (--dataset-id and --domain-id are required)",
+          "Update a dataset in one domain (--dataset-id or --table-name, and --domain-id are required)",
           (y) =>
             y
-              .option("dataset-id", { type: "number", demandOption: true, describe: "Dataset ID" })
-              .option("domain-id", { type: "number", demandOption: true, describe: "Required domain scope; never inferred from the dataset ID" })
+              .option("dataset-id", { type: "number", describe: "Dataset ID (or use --table-name)" })
+              .option("table-name", { type: "string", describe: "Registered or physical table name; resolves short names in the current workspace/schema" })
+              .option("datasource-id", { type: "number", describe: "Datasource ID to restrict name resolution" })
+              .conflicts("dataset-id", "table-name")
+              .option("domain-id", { type: "number", demandOption: true, describe: "Required domain scope; never inferred from the dataset ID or table name" })
               .option("name", { type: "string", describe: "New display name" })
               .option("description", { type: "string", describe: "New description" })
               .epilogue([
-                "IMPORTANT: pass both the dataset ID and its owning domain ID explicitly.",
+                "IMPORTANT: pass a dataset ID or table name and its owning domain ID explicitly.",
                 "Use 'domain detail <domainId> --with-tables' to verify that the dataset belongs to the domain.",
                 "",
                 "Example:",
                 "  cz-cli analytics-agent table update --dataset-id 9 --domain-id 2 --name orders",
+                "  cz-cli analytics-agent dataset update --table-name orders --domain-id 2 --description 'Order facts'",
               ].join("\n")),
           async (argv) => runTableUpdate(argv as Record<string, unknown>),
         )
@@ -3042,21 +3276,23 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
         metric
           .command(
             "list",
-            "List metrics for one or more domains",
+            "List metrics with optional domain and datasource filters",
             (y) =>
               y
-                .option("domain-ids", { type: "string", demandOption: true, describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
+                .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array; omit or use [] for no domain filter" })
                 .option("datasource-id", { type: "number", describe: "Datasource ID" })
-                .option("table-name", { type: "string", describe: "Filter by table name" })
+                .option("table-name", { type: "string", describe: "Filter by registered or physical table name; short names resolve in the current workspace/schema" })
                 .option("page-num", { type: "number", describe: "Page number" })
                 .option("page-size", { type: "number", describe: "Page size" })
                 .option("body", { type: "string", describe: "Full request body as JSON object" })
+                .example("cz-cli analytics-agent metric list --page-size 20", "不按分析域过滤，分页列出指标。")
                 .example("cz-cli analytics-agent metric list --domain-ids '[5]'", "如果只查一个域，就这样写。")
                 .example("cz-cli analytics-agent metric list --domain-ids '[5,6]'", "如果要同时查多个域，就这样写。"),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = requiredPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const body = mergeBody(parseJsonObject(argv.body, "--body"), {
+              const patch = parseJsonObject(argv.body, "--body", format)
+              const domainIds = resourceDomainIds(argv["domain-ids"] ?? patch.domainIds, format)
+              const body = mergeBody(patch, {
                 domainIds,
                 datasourceId: argv["datasource-id"],
                 tableName: argv["table-name"],
@@ -3071,14 +3307,15 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
             "Create a simple metric",
             (y) =>
               y
-                .option("domain-ids", { type: "string", demandOption: true, describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
-                .option("datasource-id", { type: "number", demandOption: true, describe: "Datasource ID" })
-                .option("table-name", { type: "string", demandOption: true, describe: "Table name" })
+                .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array; omit or use [] for an unbound definition" })
+                .option("datasource-id", { type: "number", describe: "Datasource ID; defaults to the system datasource when omitted" })
+                .option("table-name", { type: "string", demandOption: true, describe: "Registered or physical table name; short names resolve in the current workspace/schema" })
                 .option("name", { type: "string", demandOption: true, describe: "Metric name" })
                 .option("expression", { type: "string", demandOption: true, describe: "Metric aggregate expression" })
                 .option("alias", { type: "string", describe: "Metric alias list, JSON array or comma-separated list" })
                 .option("description", { type: "string", describe: "Metric description" })
                 .option("body", { type: "string", describe: "Full request body as JSON object" })
+                .example("cz-cli analytics-agent metric create --table-name orders --name total --expression 'count(*)'", "创建独立指标，使用系统默认数据源。")
                 .example(
                   "cz-cli analytics-agent metric create --domain-ids '[5]' --datasource-id 824 --table-name orders --name total_amount --expression sum(amount)",
                   "如果只创建到一个域，就这样写。",
@@ -3089,8 +3326,9 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 ),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = requiredPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const body = mergeBody(parseJsonObject(argv.body, "--body"), {
+              const patch = parseJsonObject(argv.body, "--body", format)
+              const domainIds = resourceDomainIds(argv["domain-ids"] ?? patch.domainIds, format)
+              const body = mergeBody(patch, {
                 datasourceId: argv["datasource-id"],
                 tableName: argv["table-name"],
                 names: [argv.name],
@@ -3104,40 +3342,69 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
           )
           .command(
             "update <metric-id>",
-            "Update a metric",
+            "Partially update a metric definition, preserving all domain bindings",
             (y) =>
               y
                 .positional("metric-id", { type: "number", demandOption: true, describe: "Metric ID" })
-                .option("domain-ids", { type: "string", demandOption: true, describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
-                .option("datasource-id", { type: "number", demandOption: true, describe: "Datasource ID" })
-                .option("table-name", { type: "string", demandOption: true, describe: "Table name" })
-                .option("name", { type: "string", demandOption: true, describe: "Metric name" })
-                .option("expression", { type: "string", demandOption: true, describe: "Metric aggregate expression" })
-                .option("alias", { type: "string", describe: "Metric alias list, JSON array or comma-separated list" })
-                .option("description", { type: "string", describe: "Metric description" })
-                .option("body", { type: "string", describe: "Full request body as JSON object" })
+                .option("domain-ids", { type: "string", hidden: true, describe: "Use metric update-domains instead" })
+                .option("datasource-id", { type: "number", describe: "Datasource ID" })
+                .option("table-name", { type: "string", describe: "Registered or physical table name; short names resolve in the current workspace/schema" })
+                .option("name", { type: "string", describe: "Metric name" })
+                .option("expression", { type: "string", describe: "Metric aggregate expression" })
+                .option("alias", { type: "string", describe: "Metric aliases, JSON array or comma-separated list; '[]' clears aliases" })
+                .option("description", { type: "string", describe: "Metric description; an empty string clears it" })
+                .option("base-version-id", { type: "number", describe: "Base version ID for optimistic concurrency" })
+                .option("version-description", { type: "string", describe: "Description of the new version" })
+                .option("status", { type: "string", choices: ["ENABLE", "DISABLE"], describe: "Metric status" })
+                .option("body", { type: "string", describe: "Patch JSON object; domainIds is not supported. Omitted or null fields retain their values" })
                 .example(
-                  "cz-cli analytics-agent metric update 9 --domain-ids '[5]' --datasource-id 824 --table-name orders --name total_amount --expression sum(amount)",
-                  "如果只更新一个域，就这样写。",
+                  "cz-cli analytics-agent metric update 9 --alias '[\"净营收\"]'",
+                  "只更新别名，保留现有定义和分析域绑定。",
                 )
                 .example(
-                  "cz-cli analytics-agent metric update 9 --domain-ids '[5,6]' --datasource-id 824 --table-name orders --name total_amount --expression sum(amount)",
-                  "如果要同时更新多个域，就这样写。",
+                  "cz-cli analytics-agent metric update 9 --description '更新后的描述'",
+                  "只更新描述；修改分析域绑定请使用 metric update-domains。",
                 ),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = requiredPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const body = mergeBody(parseJsonObject(argv.body, "--body"), {
-                id: argv["metric-id"],
-                datasourceId: argv["datasource-id"],
+              const body = mergeBody(parseJsonObject(argv.body, "--body", format), {
+                id: requiredPositiveIntegerValue(argv["metric-id"], "--metric-id", format),
+                datasourceId: positiveIntegerValue(argv["datasource-id"], "--datasource-id", format),
                 tableName: argv["table-name"],
-                names: [argv.name],
+                names: argv.name === undefined ? undefined : [argv.name],
                 aggExpr: argv.expression,
-                alias: parseStringList(argv.alias, "--alias"),
+                alias: parseStringList(argv.alias, "--alias", true),
                 description: argv.description,
-                domainIds,
+                baseVersionId: positiveIntegerValue(argv["base-version-id"], "--base-version-id", format),
+                versionDescription: argv["version-description"],
+                status: argv.status,
               })
-              await executeAnalyticsCommand("analytics-agent metric update", argv as Record<string, unknown>, ROUTES.simpleMetricUpdate, body)
+              if (argv["domain-ids"] !== undefined || "domainIds" in body || "domains" in body) {
+                handledError("USAGE_ERROR", "Use metric update-domains to change domain bindings; metric update only changes the definition", { format, exitCode: EXIT_USAGE_ERROR })
+              }
+              if (!["datasourceId", "tableName", "names", "description", "aggExpr", "aggFunction", "aggCol", "ext", "alias", "status"].some((key) => body[key] !== undefined && body[key] !== null)) {
+                handledError("USAGE_ERROR", "At least one metric definition field is required", { format, exitCode: EXIT_USAGE_ERROR })
+              }
+              await executeAnalyticsCommand("analytics-agent metric update", argv as Record<string, unknown>, ROUTES.simpleMetricPartialUpdate, body)
+            },
+          )
+          .command(
+            "update-domains <metric-id>",
+            "Replace a metric's domain bindings without changing its definition",
+            (y) =>
+              y
+                .positional("metric-id", { type: "number", demandOption: true, describe: "Metric ID" })
+                .option("domain-ids", { type: "string", demandOption: true, describe: "Complete domain IDs JSON array; '[]' clears all bindings" })
+                .example("cz-cli analytics-agent metric update-domains 9 --domain-ids '[5,6]'", "替换全部分析域绑定为 5 和 6。")
+                .example("cz-cli analytics-agent metric update-domains 9 --domain-ids '[]'", "清空全部分析域绑定，保留指标定义。"),
+            async (argv) => {
+              const format = typeof argv.format === "string" ? argv.format : "json"
+              const id = requiredPositiveIntegerValue(argv["metric-id"], "--metric-id", format)
+              const domainIds = resourceDomainIds(argv["domain-ids"], format)
+              if (!domainIds) {
+                handledError("USAGE_ERROR", "--domain-ids must be a JSON array of positive integers; use [] to clear all bindings", { format, exitCode: EXIT_USAGE_ERROR })
+              }
+              await executeAnalyticsCommand("analytics-agent metric update-domains", argv as Record<string, unknown>, ROUTES.simpleMetricUpdateDomains, { id, domainIds })
             },
           )
           .command(
@@ -3155,14 +3422,15 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
             "Validate a metric definition",
             (y) =>
               y
-                .option("domain-ids", { type: "string", demandOption: true, describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
-                .option("datasource-id", { type: "number", demandOption: true, describe: "Datasource ID" })
-                .option("table-name", { type: "string", demandOption: true, describe: "Table name" })
+                .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array; omit or use [] for an unbound definition" })
+                .option("datasource-id", { type: "number", describe: "Datasource ID; defaults to the system datasource when omitted" })
+                .option("table-name", { type: "string", demandOption: true, describe: "Registered or physical table name; short names resolve in the current workspace/schema" })
                 .option("name", { type: "string", demandOption: true, describe: "Metric name" })
                 .option("expression", { type: "string", demandOption: true, describe: "Metric aggregate expression" })
                 .option("alias", { type: "string", describe: "Metric alias list, JSON array or comma-separated list" })
                 .option("description", { type: "string", describe: "Metric description" })
                 .option("body", { type: "string", describe: "Full request body as JSON object" })
+                .example("cz-cli analytics-agent metric validate --table-name orders --name total --expression 'count(*)'", "校验独立指标，使用系统默认数据源。")
                 .example(
                   "cz-cli analytics-agent metric validate --domain-ids '[5]' --datasource-id 824 --table-name orders --name total_amount --expression sum(amount)",
                   "如果只校验一个域，就这样写。",
@@ -3173,8 +3441,9 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 ),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = requiredPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const body = mergeBody(parseJsonObject(argv.body, "--body"), {
+              const patch = parseJsonObject(argv.body, "--body", format)
+              const domainIds = resourceDomainIds(argv["domain-ids"] ?? patch.domainIds, format)
+              const body = mergeBody(patch, {
                 datasourceId: argv["datasource-id"],
                 tableName: argv["table-name"],
                 names: [argv.name],
@@ -3249,10 +3518,8 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                   argv as Record<string, unknown>,
                   ROUTES.simpleMetricDisable,
                   body,
-                  ROUTES.simpleMetricDetail,
-                  body,
-                  ROUTES.simpleMetricUpdate,
-                  (detail) => buildMetricUpdateBodyFromDetail(detail, "DISABLE"),
+                  ROUTES.simpleMetricPartialUpdate,
+                  { id: target.id, status: "DISABLE" },
                 )
                 return
               }
@@ -3265,8 +3532,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 "names",
                 (id, ctx) => applyStatusChangeWithFallback(
                   argv as Record<string, unknown>, id, "DISABLE", ctx,
-                  ROUTES.simpleMetricDisable, ROUTES.simpleMetricDetail, ROUTES.simpleMetricUpdate,
-                  buildMetricUpdateBodyFromDetail,
+                  ROUTES.simpleMetricDisable, ROUTES.simpleMetricPartialUpdate,
                 ),
               )
             },
@@ -3293,7 +3559,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 .option("analysis-name", { type: "string", demandOption: true, describe: "Answer builder name" })
                 .option("analysis-desc", { type: "string", describe: "Answer builder description" })
                 .option("datasource-id", { type: "number", demandOption: true, describe: "Datasource ID" })
-                .option("domain-ids", { type: "string", demandOption: true, describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
+                .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array; omit or use [] for an unbound definition" })
                 .option("content", { type: "string", describe: "Analysis DSL JSON (chartParams/outputColumns/relatedTables/sql) — see the syntax reference below" })
                 .option("content-file", { type: "string", describe: "Read Analysis DSL JSON from a UTF-8 file; recommended for long or non-ASCII content" })
                 .option("sql", { type: "string", describe: "SQL body, injected into content.sql. Single-quote it so the shell keeps ${...} placeholders intact (see notes below)" })
@@ -3311,9 +3577,10 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 .epilogue(ANSWER_BUILDER_DSL_HELP),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = requiredPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const content = await resolveAnswerBuilderContent(argv as Record<string, unknown>, format)
-              const body = mergeBody(await resolveAnswerBuilderBody(argv as Record<string, unknown>, format), {
+              const patch = await resolveAnswerBuilderBody(argv as Record<string, unknown>, format)
+              const domainIds = resourceDomainIds(argv["domain-ids"] ?? patch.domainIds, format)
+              const content = await resolveAnswerBuilderContent(argv as Record<string, unknown>, format, patch.content)
+              const body = mergeBody(patch, {
                 analysisName: argv["analysis-name"],
                 analysisDesc: argv["analysis-desc"],
                 datasourceId: argv["datasource-id"],
@@ -3325,41 +3592,47 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
           )
           .command(
             "update <analysis-id>",
-            "Update an answer builder",
+            "Partially update an answer builder; omitted fields retain their values",
             (y) =>
               y
                 .positional("analysis-id", { type: "number", demandOption: true, describe: "Answer builder ID" })
-                .option("analysis-name", { type: "string", demandOption: true, describe: "Answer builder name" })
+                .option("analysis-name", { type: "string", describe: "Answer builder name" })
                 .option("analysis-desc", { type: "string", describe: "Answer builder description" })
-                .option("datasource-id", { type: "number", demandOption: true, describe: "Datasource ID" })
-                .option("domain-ids", { type: "string", demandOption: true, describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
+                .option("datasource-id", { type: "number", describe: "Datasource ID" })
+                .option("domain-ids", { type: "string", describe: "Domain IDs JSON array; omit to retain bindings, [] clears all bindings" })
                 .option("content", { type: "string", describe: "Analysis DSL JSON (chartParams/outputColumns/relatedTables/sql) — see the syntax reference below" })
                 .option("content-file", { type: "string", describe: "Read Analysis DSL JSON from a UTF-8 file; recommended for long or non-ASCII content" })
                 .option("sql", { type: "string", describe: "SQL body, injected into content.sql. Single-quote it so the shell keeps ${...} placeholders intact (see notes below)" })
                 .option("sql-file", { type: "string", describe: "Read SQL verbatim from a UTF-8 file; recommended for multiline SQL or ${...} placeholders" })
-                .option("body", { type: "string", describe: "Full request body as JSON object" })
                 .option("body-file", { type: "string", describe: "Read the base request body from a UTF-8 JSON object file" })
-                .example(
-                  "cz-cli analytics-agent answer-builder update 9 --analysis-name total-sales --datasource-id 824 --domain-ids '[5]' --content '{\"outputColumns\":[{\"name\":\"total_amount\",\"metricName\":\"total_amount\",\"type\":\"decimal\"}]}' --sql 'select sum(amount) as total_amount'",
-                  "如果只更新一个域，就这样写。",
-                )
-                .example(
-                  "cz-cli analytics-agent answer-builder update 9 --analysis-name total-sales --datasource-id 824 --domain-ids '[5,6]' --content '{\"outputColumns\":[{\"name\":\"total_amount\",\"metricName\":\"total_amount\",\"type\":\"decimal\"}]}' --sql 'select sum(amount) as total_amount'",
-                  "如果要同时更新多个域，就这样写。",
-                )
+                .option("base-version-id", { type: "number", describe: "Base version ID for optimistic concurrency" })
+                .option("version-description", { type: "string", describe: "Description of the new version" })
+                .option("status", { type: "string", choices: ["ENABLE", "DISABLE"], describe: "Answer Builder status" })
+                .option("body", { type: "string", describe: "Full request body as JSON object" })
+                .example("cz-cli analytics-agent answer-builder update 9 --analysis-desc '新的说明'", "只更新描述，保留 SQL/DSL、名称、数据源和域绑定。")
+                .example("cz-cli analytics-agent answer-builder update 9 --domain-ids '[]'", "清空全部分析域绑定，保留定义。")
                 .epilogue(ANSWER_BUILDER_DSL_HELP),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = requiredPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const content = await resolveAnswerBuilderContent(argv as Record<string, unknown>, format)
-              const body = mergeBody(await resolveAnswerBuilderBody(argv as Record<string, unknown>, format), {
-                id: argv["analysis-id"],
+              const patch = await resolveAnswerBuilderBody(argv as Record<string, unknown>, format)
+              const domainIds = resourceDomainIds(argv["domain-ids"] ?? patch.domainIds, format)
+              const content = argv.content !== undefined || argv["content-file"] !== undefined || argv.sql !== undefined || argv["sql-file"] !== undefined || patch.content !== undefined
+                ? await resolveAnswerBuilderContent(argv as Record<string, unknown>, format, patch.content)
+                : undefined
+              const body = mergeBody(patch, {
+                id: requiredPositiveIntegerValue(argv["analysis-id"], "--analysis-id", format),
                 analysisName: argv["analysis-name"],
                 analysisDesc: argv["analysis-desc"],
                 datasourceId: argv["datasource-id"],
                 domainIds,
                 content,
+                baseVersionId: positiveIntegerValue(argv["base-version-id"], "--base-version-id", format),
+                versionDescription: argv["version-description"],
+                status: argv.status,
               })
+              if (!["analysisName", "analysisDesc", "datasourceId", "domainIds", "content", "status", "extObj"].some((key) => body[key] !== undefined && body[key] !== null)) {
+                handledError("USAGE_ERROR", "At least one answer builder field is required", { format, exitCode: EXIT_USAGE_ERROR })
+              }
               await executeAnalyticsCommand("analytics-agent answer-builder update", argv as Record<string, unknown>, ROUTES.answerBuilderUpdate, body)
             },
           )
@@ -3426,10 +3699,8 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                   argv as Record<string, unknown>,
                   ROUTES.answerBuilderDisable,
                   body,
-                  ROUTES.answerBuilderDetail,
-                  body,
                   ROUTES.answerBuilderUpdate,
-                  (detail) => buildAnswerBuilderUpdateBodyFromDetail(detail, "DISABLE"),
+                  { id: target.id, status: "DISABLE" },
                 )
                 return
               }
@@ -3442,8 +3713,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 "analysisName",
                 (id, ctx) => applyStatusChangeWithFallback(
                   argv as Record<string, unknown>, id, "DISABLE", ctx,
-                  ROUTES.answerBuilderDisable, ROUTES.answerBuilderDetail, ROUTES.answerBuilderUpdate,
-                  buildAnswerBuilderUpdateBodyFromDetail,
+                  ROUTES.answerBuilderDisable, ROUTES.answerBuilderUpdate,
                 ),
               )
             },
@@ -3473,7 +3743,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
             "List answer builders",
             (y) =>
               y
-                .option("domain-ids", { type: "string", describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
+                .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array; omit or use [] for no domain filter" })
                 .option("datasource-id", { type: "number", describe: "Datasource ID" })
                 .option("page-num", { type: "number", describe: "Page number" })
                 .option("page-size", { type: "number", describe: "Page size" })
@@ -3482,8 +3752,9 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 .example("cz-cli analytics-agent answer-builder list --domain-ids '[5,6]'", "如果要同时查多个域，就这样写。"),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = optionalPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const body = mergeBody(parseJsonObject(argv.body, "--body"), {
+              const patch = parseJsonObject(argv.body, "--body", format)
+              const domainIds = resourceDomainIds(argv["domain-ids"] ?? patch.domainIds, format)
+              const body = mergeBody(patch, {
                 domainIds,
                 datasourceId: argv["datasource-id"],
                 pageNum: argv["page-num"],
@@ -3500,7 +3771,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 .option("analysis-name", { type: "string", demandOption: true, describe: "Answer builder name" })
                 .option("analysis-desc", { type: "string", describe: "Answer builder description" })
                 .option("datasource-id", { type: "number", demandOption: true, describe: "Datasource ID" })
-                .option("domain-ids", { type: "string", demandOption: true, describe: "Domain IDs JSON array, e.g. '[5]' or '[5,6]'" })
+                .option("domain-ids", { type: "string", describe: "Optional domain IDs JSON array; omit or use [] for an unbound definition" })
                 .option("content", { type: "string", describe: "Analysis DSL JSON (chartParams/outputColumns/relatedTables/sql) — see the syntax reference below" })
                 .option("content-file", { type: "string", describe: "Read Analysis DSL JSON from a UTF-8 file; recommended for long or non-ASCII content" })
                 .option("sql", { type: "string", describe: "SQL body, injected into content.sql. Single-quote it so the shell keeps ${...} placeholders intact (see notes below)" })
@@ -3518,9 +3789,10 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 .epilogue(ANSWER_BUILDER_DSL_HELP),
             async (argv) => {
               const format = typeof argv.format === "string" ? argv.format : "json"
-              const domainIds = requiredPositiveIntegerJsonArray(argv["domain-ids"], "--domain-ids", format)
-              const content = await resolveAnswerBuilderContent(argv as Record<string, unknown>, format)
-              const body = mergeBody(await resolveAnswerBuilderBody(argv as Record<string, unknown>, format), {
+              const patch = await resolveAnswerBuilderBody(argv as Record<string, unknown>, format)
+              const domainIds = resourceDomainIds(argv["domain-ids"] ?? patch.domainIds, format)
+              const content = await resolveAnswerBuilderContent(argv as Record<string, unknown>, format, patch.content)
+              const body = mergeBody(patch, {
                 analysisName: argv["analysis-name"],
                 analysisDesc: argv["analysis-desc"],
                 datasourceId: argv["datasource-id"],
@@ -3859,6 +4131,18 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
       })
       .command("session", "Manage Analytics Agent text2insight sessions", (session) => {
         session
+          .command(
+            "questions",
+            "List all historical questions in a session (newest first)",
+            (y) => y
+              .option("session-id", { type: "number", demandOption: true, describe: "Session ID" })
+              .option("include-answers", { type: "boolean", default: false, describe: "Include full question records with answer responses" })
+              .example("cz-cli analytics-agent session questions --session-id 1354 --format table", "Show every question in a session")
+              .example("cz-cli analytics-agent session questions --session-id 1354 --include-answers", "Read historical questions and answers"),
+            async (argv) => {
+              await executeSessionQuestionsCommand(argv as Record<string, unknown>)
+            },
+          )
           .command(
             "list",
             "List text2insight sessions in one domain (--domain-id is required)",

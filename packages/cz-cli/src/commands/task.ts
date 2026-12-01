@@ -2,6 +2,7 @@ import type { Argv } from "yargs"
 import type { SaveTaskConfigParams } from "@clickzetta/sdk"
 import { commandGroup } from "../command-group.js"
 import { readFileSync } from "node:fs"
+import { isDeepStrictEqual } from "node:util"
 import {
   listTasks, createTask, getTaskDetail, getTaskConfigDetail,
   getTaskPublishedVersionDetail,
@@ -89,6 +90,7 @@ import {
   INTEGRATION_FILE_TYPES,
   SCRIPT_FILE_TYPES,
   TASK_EDIT_STATE_CLI_NAMES,
+  TASK_RUN_STATUS_NAMES,
   UI_ONLY_FILE_TYPES,
   UI_ONLY_SYNC_FILE_TYPES,
   addMethodName,
@@ -179,30 +181,33 @@ function inferParamType(value: string): "manual" | "system" {
   return "manual"
 }
 
-export function parseParamValueList(raw: string): unknown[] | null {
-  const cleaned = raw.trim().replace(/^'|'$/g, "")
+export function parseParamValueList(raw: string) {
+  const cleaned = raw.trim().replace(/^'([\s\S]*)'$/, "$1").trim()
   const candidates = [cleaned]
   if (cleaned.includes('\\"')) candidates.push(cleaned.replace(/\\"/g, "\""))
-  const tryJson = (): Record<string, string> | null => {
+  const tryJson = (): unknown => {
     for (const candidate of candidates) {
       try { return JSON.parse(candidate) } catch {}
     }
     return null
   }
   const tryRelaxed = (): Record<string, string> | null => {
-    const relaxed = candidates[candidates.length - 1]!.replace(/^\{|\}$/g, "").trim()
-    if (!relaxed) return null
-    const pairs = relaxed.split(",").map((pair) => {
+    // Some Windows shells strip the quotes. Only recover complete, unquoted objects.
+    if (!/^\{[^{}"']+\}$/.test(cleaned)) return null
+    const pairs = cleaned.slice(1, -1).split(",").map((pair) => {
       const idx = pair.indexOf(":")
-      if (idx <= 0) return null
-      return [pair.slice(0, idx).trim().replace(/^["']|["']$/g, ""), pair.slice(idx + 1).trim().replace(/^["']|["']$/g, "")] as [string, string]
+      const key = pair.slice(0, idx).trim()
+      const value = pair.slice(idx + 1).trim()
+      return idx > 0 && key ? [key, value] as const : null
     })
-    if (pairs.some((p) => p === null)) return null
-    return Object.fromEntries(pairs as [string, string][])
+    if (!pairs.every((pair) => pair !== null)) return null
+    return Object.fromEntries(pairs)
   }
   const parsed = tryJson() ?? tryRelaxed()
-  if (!parsed) return null
-  return Object.entries(parsed).map(([k, v], i) => ({
+  if (!isRecord(parsed)) return null
+  const entries = Object.entries(parsed)
+  if (!entries.every((entry): entry is [string, string] => entry[0].trim().length > 0 && typeof entry[1] === "string")) return null
+  return entries.map(([k, v], i) => ({
     encrypt: false,
     id: String(Date.now() + i),
     ignore: false,
@@ -213,13 +218,22 @@ export function parseParamValueList(raw: string): unknown[] | null {
   }))
 }
 
+class TaskDraftError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message)
+  }
+}
+
 export function mergeTaskParamValueList(
   existingParams: Record<string, unknown>[],
   overrideMap: Record<string, string>,
 ): unknown[] {
   const updated = existingParams.map((param) => {
     const key = String(param.paramKey ?? param.paramName ?? "")
-    if (!(key in overrideMap)) return param
+    if (!Object.hasOwn(overrideMap, key)) return param
+    if ((param.encrypt != null && param.encrypt !== false) || (param.ref != null && param.ref !== 0)) {
+      throw new TaskDraftError("INVALID_ARGUMENTS", "Cannot override encrypted or referenced parameters. Use Studio to change those values.")
+    }
     const value = overrideMap[key]!
     return { ...param, paramValue: value, paramType: inferParamType(value) }
   })
@@ -363,13 +377,6 @@ async function autoResolveLakehouseDs(sc: StudioConfig): Promise<{ id: number; n
   return { id: Number(match.id), name: String(match.dsName ?? "LAKEHOUSE") }
 }
 
-async function isUiOnlyTask(sc: StudioConfig, fileId: number): Promise<boolean> {
-  const detail = await getTaskDetail(sc, fileId)
-  const data = detail.data as Record<string, unknown> | undefined
-  const fileType = Number(data?.fileType ?? data?.file_type ?? 0)
-  return UI_ONLY_FILE_TYPES.has(fileType)
-}
-
 function normalizeCron(value: string): string {
   const parts = value.split(/\s+/)
   if (parts.length === 5) {
@@ -390,13 +397,78 @@ function normalizeScheduleClock(value: string, label: string): string {
   return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`
 }
 
+async function readDraftParamsForSave(
+  sc: StudioConfig,
+  fileId: number,
+  format: string | undefined,
+  options?: { requireNonStudioType: boolean },
+) {
+  const draft = draftParameters((await getTaskDetail(sc, fileId)).data)
+  const detail = draft.detail
+  const taskDetail = draft.taskDetail
+  const fileTypes = [taskDetail.fileType, taskDetail.file_type, detail.fileType, detail.file_type]
+    .filter((value) => value != null)
+    .map((value) => typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value)
+  const fileType = fileTypes[0]
+  if ((options?.requireNonStudioType && fileType === undefined) ||
+    fileTypes.some((value) => typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value !== fileType)) {
+    handledError("INVALID_RESPONSE", "Cannot read current task type; draft was not saved.", { format })
+  }
+  if (options?.requireNonStudioType && typeof fileType === "number" && UI_ONLY_FILE_TYPES.has(fileType)) {
+    handledError("UI_ONLY_TASK", "This task type requires configuration via Studio UI.", {
+      format,
+      aiMessage: `Open Studio to configure: ${studioUrl(sc, fileId)}`,
+    })
+  }
+  return draft.params
+}
+
+function draftParameters(detail: unknown) {
+  if (!isRecord(detail) || Object.keys(detail).length === 0) {
+    throw new TaskDraftError("INVALID_RESPONSE", "Cannot read current task parameters; draft was not saved.")
+  }
+  const taskDetail = detail.taskDetail ?? detail
+  if (!isRecord(taskDetail) || Object.keys(taskDetail).length === 0) {
+    throw new TaskDraftError("INVALID_RESPONSE", "Cannot read current task parameters; draft was not saved.")
+  }
+  const nestedParams = taskDetail.paramValueList
+  const topLevelParams = detail.paramValueList
+  if (nestedParams != null && topLevelParams != null && !isDeepStrictEqual(nestedParams, topLevelParams)) {
+    throw new TaskDraftError("INVALID_RESPONSE", "The draft contains conflicting parameter lists; draft was not saved.")
+  }
+  const existing = nestedParams ?? topLevelParams ?? []
+  if (!Array.isArray(existing) || !existing.every((param): param is Record<string, unknown> => {
+    if (!isRecord(param)) return false
+    const key = param.paramKey ?? param.paramName
+    return typeof key === "string" && key.trim().length > 0
+  })) {
+    throw new TaskDraftError("INVALID_RESPONSE", "Cannot read current task parameters; draft was not saved.")
+  }
+  return { detail, taskDetail, params: existing }
+}
+
+function readDraftScript(detail: Record<string, unknown>, taskDetail: Record<string, unknown>) {
+  const script = taskDetail.fileContent ?? taskDetail.dataFileContent ??
+    detail.fileContent ?? detail.dataFileContent ??
+    taskDetail.taskContent ?? taskDetail.task_content ?? taskDetail.script ?? taskDetail.content ??
+    detail.taskContent ?? detail.task_content ?? detail.script ?? detail.content
+  if (typeof script !== "string") {
+    throw new TaskDraftError("INVALID_RESPONSE", "Cannot read current task script; draft was not saved.")
+  }
+  return script
+}
+
+function reportDraftSaved(sc: StudioConfig, fileId: number, format: string | undefined) {
+  success({ message: "Draft saved", studio_url: studioUrl(sc, fileId) }, { format, aiMessage: t("task_save_online_reminder", fileId) })
+}
+
 async function ctx(argv: Record<string, unknown>): Promise<StudioConfig> {
   return getStudioContext(argv)
 }
 
 function reportTaskError(err: unknown, format: string | undefined): void {
   if (isHandledCliError(err)) return
-  error("TASK_ERROR", err instanceof Error ? err.message : String(err), { format })
+  error(err instanceof TaskDraftError ? err.code : "TASK_ERROR", err instanceof Error ? err.message : String(err), { format })
 }
 
 function summarizeWorkspaceParamFailure(detail: Record<string, unknown>): string {
@@ -854,7 +926,7 @@ async function parseLineageForSave(sc: StudioConfig, fileId: number, schemaName:
     projectId: sc.projectId,
     workspaceId: sc.workspaceId,
     schemaName,
-    dataFileContent: String(detailObj.fileContent ?? detailObj.dataFileContent ?? ""),
+    dataFileContent: readDraftScript(detailData, detailObj),
     dataFileId: fileId,
   })
   const data = isRecord(resp.data) ? resp.data : {}
@@ -952,8 +1024,20 @@ async function existingMergeTaskConfig(sc: StudioConfig, fileId: number): Promis
   }
 }
 
+const scheduleCreatedTypeOption = {
+  type: "string",
+  describe: "Schedule activation: 1=next day (T+1), 2=after publish; preserves existing mode when omitted",
+} as const
+
+function parseScheduleCreatedType(value: unknown, format: string | undefined) {
+  if (value === undefined) return undefined
+  if (value === "1" || value === "2") return value
+  handledError("INVALID_ARGUMENTS", "--schedule-created-type must be 1 (next day) or 2 (after publish).", { format, exitCode: 2 })
+}
+
 function existingStudioScheduleFields(data: Record<string, unknown>) {
   return {
+    ...(data.scheduleCreatedType != null && { scheduleCreatedType: String(data.scheduleCreatedType) }),
     ...(Array.isArray(data.schedule) && { schedule: data.schedule as unknown[][] }),
     ...(data.frequency !== undefined && { frequency: String(data.frequency) }),
     ...(data.scheduleStartTime !== undefined && { scheduleStartTime: String(data.scheduleStartTime) }),
@@ -1151,6 +1235,7 @@ const SCHEDULE_INFO_FIELDS: Record<string, string> = {
   cycleTaskName: "task_name", cycleTaskCode: "task_code",
   cycleTaskType: "task_type", cronExpression: "cron_expression",
   taskStatus: "task_status", scheduleConfigType: "schedule_config_type",
+  scheduleCreatedType: "schedule_created_type",
   taskOwnerCn: "owner_cn", taskOwnerEn: "owner_en",
   retryCount: "retry_count", retryIntervalTime: "retry_interval_time",
   retryIntervalTimeUnit: "retry_interval_time_unit",
@@ -1194,6 +1279,7 @@ const CONFIG_DETAIL_FIELDS: Record<string, string> = {
   executeTimeout: "execute_timeout", executeTimeoutUnit: "execute_timeout_unit",
   taskPriority: "task_priority", triggerType: "trigger_type",
   scheduleRateType: "schedule_rate_type", scheduleConfigType: "schedule_config_type",
+  scheduleCreatedType: "schedule_created_type",
   dependencyTimeout: "dependency_timeout", dependencyTimeoutUnit: "dependency_timeout_unit",
   configProperties: "config_properties",
 }
@@ -1238,6 +1324,7 @@ function convertConfigFields(data: Record<string, unknown>): Record<string, unkn
 function normalizePublishComparableSchedule(data: Record<string, unknown>) {
   return {
     cron_express: data.cron_express ?? "",
+    schedule_created_type: data.schedule_created_type == null ? "" : String(data.schedule_created_type),
     retry_count: data.retry_count ?? "",
     retry_interval_time: data.retry_interval_time ?? "",
     retry_interval_time_unit: data.retry_interval_time_unit ?? "",
@@ -1511,10 +1598,19 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             }
             const oldData = isRecord(oldResp.data) ? oldResp.data : {}
             const mergeTaskName = String(taskDetail.dataFileName ?? taskDetail.fileName ?? oldData.dataFileName ?? argv.task)
-            const cronText = (argv.cron as string | undefined) ?? (oldData.cronExpress as string | undefined) ?? "0 00 00 * * ? *"
-            const cronResult = convertAgentCron(cronText)
-            if (!cronResult.ok || !cronResult.outputCron) {
-              error("INVALID_CRON", cronResult.error ?? "Invalid cron expression", { format, exitCode: 2 })
+            const storedCron = argv.cron == null ? (oldData.cronExpress as string | undefined) : undefined
+            const cronResult = convertAgentCron((argv.cron as string | undefined) ?? storedCron ?? "0 00 00 * * ? *")
+            const shouldRegenerateSchedule = argv.cron != null || !Array.isArray(oldData.schedule)
+            // The stored cron came from Studio (its UI or an older cz-cli). When its stored schedule is kept,
+            // save it back unchanged instead of rejecting a cron the user never typed.
+            const cronExpress = cronResult.ok && cronResult.outputCron
+              ? cronResult.outputCron
+              : shouldRegenerateSchedule ? undefined : storedCron
+            if (!cronExpress) {
+              const message = cronResult.error ?? "Invalid cron expression"
+              error("INVALID_CRON", storedCron
+                ? `The task's stored cron '${storedCron}' cannot be converted to a Studio schedule: ${message} Pass --cron to set a new schedule.`
+                : message, { format, exitCode: 2 })
               return
             }
             const dependencies = await Promise.all(dependencyNames.map(async (dependencyName) => {
@@ -1559,13 +1655,12 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             const activeStartTime = formatIsoStartOfDay(oldData.activeStartTime as string | undefined)
             const configProperties = mergeConfigProperties(oldData.configProperties)
             const vc = await resolveScheduleVc(sc, argv, oldData)
-            const shouldRegenerateSchedule = argv.cron != null || !Array.isArray(oldData.schedule)
             const resp = await saveTaskConfig(sc, {
               dataFileId: fileId,
               projectId: sc.projectId,
               updateBy: String(sc.userId),
               instanceName: sc.instanceName,
-              cronExpress: cronResult.outputCron,
+              cronExpress,
               activeStartTime,
               activeEndTime: formatIsoStartOfDay((oldData.activeEndTime as string | undefined) ?? "2099-01-01"),
               ownerCnName: String(taskDetail.ownerCnName ?? taskDetailData.ownerCnName ?? sc.userId),
@@ -1595,6 +1690,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               ...(shouldRegenerateSchedule
                 ? studioScheduleFieldsFromCron(cronResult, activeStartTime, configProperties)
                 : existingStudioScheduleFields(oldData)),
+              ...(oldData.scheduleCreatedType != null && { scheduleCreatedType: String(oldData.scheduleCreatedType) }),
             })
             logOperation("task save-merge", { ok: true })
             success({
@@ -2204,6 +2300,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         (y) =>
           y
             .positional("name", { type: "string", demandOption: true })
+            .option("schedule-created-type", scheduleCreatedTypeOption)
             .option("type", { type: "string", demandOption: true, describe: `Task type: ${SCRIPT_TASK_TYPE_OPTIONS_TEXT}. For non-script task types, use their dedicated create/setup commands where applicable.` })
             .option("folder", { type: "string", describe: "Folder ID or name (required). Run 'cz-cli task folder-tree' to find folder IDs." })
             .option("content", { type: "string", describe: "Script content as a string. Use --file to read from a file instead." })
@@ -2217,11 +2314,27 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         async (argv) => {
           const format = argv.format
           try {
+            const scheduleCreatedType = parseScheduleCreatedType(argv["schedule-created-type"], format)
+            if (scheduleCreatedType !== undefined && !argv.cron) {
+              error("INVALID_ARGUMENTS", "--schedule-created-type requires --cron for create-setup.", { format, exitCode: 2 }); return
+            }
             if (argv.content && argv.file) {
               error("INVALID_ARGUMENTS", "Provide --content or --file, not both.", { format, exitCode: 2 }); return
             }
+            // Validate the cron before anything is created so INVALID_CRON cannot leave an orphan task.
+            const cronResult = argv.cron ? convertAgentCron(argv.cron as string) : undefined
+            if (cronResult && (!cronResult.ok || !cronResult.outputCron)) {
+              error("INVALID_CRON", cronResult.error ?? "Invalid cron expression", { format, exitCode: 2 }); return
+            }
             if (!argv.content && !argv.file && !argv.cron) {
               process.stderr.write("Warning: no --content/--file or --cron provided. Task will be created as an empty draft.\n")
+            }
+            const parsedFileType = parseTaskType(argv.type as string)
+            const uiOnly = UI_ONLY_FILE_TYPES.has(parsedFileType)
+            const paramValueList = argv.params === undefined ? undefined : parseParamValueList(argv.params)
+            if (paramValueList === null) {
+              error("INVALID_ARGUMENTS", "--params must be an object with non-blank names and string values.", { format, exitCode: 2 })
+              return
             }
             const sc = await ctx(argv)
             const folderRaw = (argv.folder as string | undefined)?.trim()
@@ -2244,9 +2357,8 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             }
 
             // Step 1: create
-            const parsedFileType = parseTaskType(argv.type as string)
             // UI_ONLY types: content must be configured in Studio UI
-            if (UI_ONLY_FILE_TYPES.has(parsedFileType)) {
+            if (uiOnly) {
               const createResp = await createTask(sc, {
                 fileType: String(parsedFileType),
                 createdBy: String(sc.userId),
@@ -2285,14 +2397,8 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             // Steps 2 & 3 with rollback on failure
             try {
               // Step 2: save content (optional)
-              let paramValueList: unknown[] | undefined
               if (argv.content || argv.file) {
                 const text = argv.content ?? readFileSync(argv.file as string, "utf-8")
-                if (argv.params) {
-                  const result = parseParamValueList(argv.params as string)
-                  if (!result) { error("INVALID_ARGUMENTS", `--params is not valid: ${argv.params}`, { format }); return }
-                  paramValueList = result
-                }
                 let casAdhocConfigs: string | undefined
                 if (argv.datasource) {
                   const ds = await resolveDatasource(sc, String(argv.datasource))
@@ -2317,14 +2423,11 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               }
 
               // Step 3: save cron (optional)
-              if (argv.cron) {
-                const cronResult = convertAgentCron(argv.cron as string)
-                if (!cronResult.ok || !cronResult.outputCron) {
-                  error("INVALID_CRON", cronResult.error ?? "Invalid cron expression", { format, exitCode: 2 }); return
-                }
+              if (cronResult?.outputCron) {
                 const oldConfigProps: Record<string, unknown> = {}
                 const activeStartTime = new Date().toISOString().slice(0, 10) + "T00:00:00.000Z"
                 await saveTaskConfig(sc, {
+                  scheduleCreatedType,
                   dataFileId: fileId,
                   projectId: sc.projectId,
                   updateBy: String(sc.userId),
@@ -2586,7 +2689,9 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .positional("task", { type: "string", demandOption: true })
             .option("content", { type: "string", describe: "Script content" })
             .option("file", { alias: "f", type: "string", describe: "Read content from file" })
-            .option("params", { type: "string", describe: 'Runtime parameters as JSON object. Values starting with "$[" or matching system param names (bizdate, sys_biz_day, sys_plan_day, etc.) are treated as system/expression params automatically. e.g. \'{"city":"beijing","dt":"bizdate","yesterday":"$[yyyy-MM-dd,-1d]"}\'' })
+            .option("clear-params", { type: "boolean", describe: "Remove all runtime parameters. Conflicts with --params." })
+            .conflicts("clear-params", "params")
+            .option("params", { type: "string", describe: 'Merge runtime parameter values by key. Values starting with "$[" or matching system param names (bizdate, sys_biz_day, sys_plan_day, etc.) are treated as system/expression params automatically. e.g. \'{"city":"beijing","dt":"bizdate","yesterday":"$[yyyy-MM-dd,-1d]"}\'' })
             .option("datasource", { type: "string", describe: "JDBC datasource name or ID to bind (auto-resolves dsType)" })
             .option("database", { type: "string", describe: "JDBC database/schema name to USE after connecting" }),
         async (argv) => {
@@ -2596,23 +2701,18 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               error("INVALID_ARGUMENTS", "Exactly one of --content or --file is required.", { format, exitCode: 2 })
               return
             }
+            const overrides = argv.params === undefined ? undefined : parseParamValueList(argv.params as string)
+            if (overrides === null) {
+              error("INVALID_ARGUMENTS", "--params must be an object with non-blank names and string values. Draft was not saved.", { format })
+              return
+            }
             const text = argv.content ?? readFileSync(argv.file as string, "utf-8")
             const sc = await ctx(argv)
             const fileId = await resolveTaskId(sc, argv.task as string, format)
-            if (await isUiOnlyTask(sc, fileId)) {
-              error("UI_ONLY_TASK", `This task type requires configuration via Studio UI.`, {
-                format,
-                aiMessage: `Open Studio to configure: ${studioUrl(sc, fileId)}`,
-              }); return
-            }
-            let paramValueList: unknown[] | undefined
-            if (argv.params) {
-              const result = parseParamValueList(argv.params as string)
-              if (!result) {
-                error("INVALID_ARGUMENTS", `--params is not valid: ${argv.params}. Use: --params '{"key":"value","dt":"bizdate","yesterday":"$[yyyy-MM-dd,-1d]"}'`, { format }); return
-              }
-              paramValueList = result
-            }
+            const existing = await readDraftParamsForSave(sc, fileId, format, { requireNonStudioType: true })
+            const paramValueList = overrides
+              ? mergeTaskParamValueList(existing, Object.fromEntries(overrides.map((param) => [param.paramKey, param.paramValue])))
+              : argv.clearParams ? [] : existing
             // Build adhocConfigs for JDBC datasource binding
             let adhocConfigs: string | undefined
             if (argv.datasource) {
@@ -2625,18 +2725,18 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                 schema: "public",
               })
             }
-            const resp = await saveTaskContent(sc, {
+            await saveTaskContent(sc, {
               dataFileId: fileId,
               dataFileContent: text,
               projectId: sc.projectId,
               updateBy: String(sc.userId),
               instanceName: sc.instanceName,
               replaceEscapedChars: false,
-              ...(paramValueList && { paramValueList }),
+              paramValueList,
               ...(adhocConfigs && { adhocConfigs }),
             })
             logOperation("task save-content", { ok: true })
-            success({ ...resp.data as object, studio_url: studioUrl(sc, fileId) }, { format, aiMessage: t("task_save_online_reminder", fileId) })
+            reportDraftSaved(sc, fileId, format)
           } catch (err) {
             reportTaskError(err, format)
           }
@@ -2902,6 +3002,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         (y) =>
           y
             .positional("task", { type: "string", demandOption: true })
+            .option("schedule-created-type", scheduleCreatedTypeOption)
             .option("cron", { type: "string", demandOption: true, describe: "Cron expression — ClickZetta uses 7-field format: second minute hour day month weekday year (e.g. '0 30 9 * * ? *' = daily 09:30)" })
             .option("vc", { type: "string", describe: "Virtual cluster code (integration tasks MUST use INTEGRATION type VC)" })
             .option("vc-id", { type: "string", describe: "Virtual cluster ID" })
@@ -2912,6 +3013,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         async (argv) => {
           const format = argv.format
           try {
+            const scheduleCreatedType = parseScheduleCreatedType(argv["schedule-created-type"], format)
             const sc = await ctx(argv)
             const fileId = await resolveTaskId(sc, argv.task as string, format)
             const cronResult = convertAgentCron(argv.cron as string)
@@ -2976,6 +3078,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               dataFileOutputListReqs: outputTables,
               configProperties: JSON.stringify(oldConfigProps),
               ...studioScheduleFieldsFromCron(cronResult, activeStartTime, oldConfigProps),
+              scheduleCreatedType: scheduleCreatedType ?? (oldData.scheduleCreatedType == null ? undefined : String(oldData.scheduleCreatedType)),
               ...(cronExistingParams && cronExistingParams.length > 0 && { paramValueList: cronExistingParams }),
             })
             logOperation("task save-cron", { ok: true })
@@ -2991,6 +3094,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         (y) =>
           y
             .positional("task", { type: "string", demandOption: true })
+            .option("schedule-created-type", scheduleCreatedTypeOption)
             .option("retry-count", { type: "number", describe: "Max retry attempts" })
             .option("retry-interval", { type: "number", describe: "Retry interval value" })
             .option("retry-unit", { type: "string", describe: "Retry interval unit (m/s)" })
@@ -3010,7 +3114,8 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         async (argv) => {
           const format = argv.format
           try {
-            const configOpts = ["retry-count", "retry-interval", "retry-unit", "rerun-property", "self-depends", "vc", "vcluster", "vc-id", "schema", "timeout", "timeout-unit", "auto-lineage", "deps", "outputs", "output-tables", "param"] as const
+            const scheduleCreatedType = parseScheduleCreatedType(argv["schedule-created-type"], format)
+            const configOpts = ["schedule-created-type", "retry-count", "retry-interval", "retry-unit", "rerun-property", "self-depends", "vc", "vcluster", "vc-id", "schema", "timeout", "timeout-unit", "auto-lineage", "deps", "outputs", "output-tables", "param"] as const
             if (!configOpts.some((k) => argv[k] != null)) {
               error("INVALID_ARGUMENTS", "At least one configuration option is required.", { format, exitCode: 2 })
               return
@@ -3047,28 +3152,20 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                 })
                 : lineage.dataFileOutputListReqs
 
-            // Build paramValueList from --param, merging with existing
+            const draft = draftParameters((await getTaskDetail(sc, fileId)).data)
             const paramOverrides = (argv.param as string[] | undefined) ?? []
-            let paramValueList: unknown[] | undefined
-            let existingContent = ""
-            {
-              const detailResp = await getTaskDetail(sc, fileId)
-              const detailData = (detailResp.data && typeof detailResp.data === "object" ? detailResp.data : {}) as Record<string, unknown>
-              const detailObj = (typeof detailData.taskDetail === "object" && detailData.taskDetail !== null
-                ? detailData.taskDetail
-                : detailData) as Record<string, unknown>
-              const existingParams = ((detailObj.paramValueList ?? detailData.paramValueList) as Record<string, unknown>[] | undefined) ?? []
-              existingContent = String(detailObj.fileContent ?? detailObj.dataFileContent ?? detailData.fileContent ?? detailData.dataFileContent ?? "")
-              if (paramOverrides.length > 0) {
-                const overrideMap: Record<string, string> = {}
-                for (const p of paramOverrides) {
-                  const eq = p.indexOf("=")
-                  if (eq > 0) overrideMap[p.slice(0, eq)] = p.slice(eq + 1)
-                }
-                paramValueList = mergeTaskParamValueList(existingParams, overrideMap)
-              } else if (existingParams.length > 0) {
-                paramValueList = existingParams
-              }
+            const paramValueList = paramOverrides.length > 0
+              ? mergeTaskParamValueList(draft.params, Object.fromEntries(paramOverrides.flatMap((param) => {
+                const eq = param.indexOf("=")
+                if (eq < 0) return []
+                const key = param.slice(0, eq)
+                if (!key.trim()) handledError("INVALID_ARGUMENTS", "--param requires a non-blank parameter name.", { format })
+                return [[key, param.slice(eq + 1)]]
+              })))
+              : draft.params.length > 0 ? draft.params : undefined
+            const contentSave = paramValueList === undefined ? undefined : {
+              dataFileContent: readDraftScript(draft.detail, draft.taskDetail),
+              paramValueList,
             }
 
             const resp = await saveTaskConfig(sc, {
@@ -3095,20 +3192,24 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               dataFileOutputListReqs: outputTables,
               configProperties: oldData.configProperties ?? "{}",
               ...existingStudioScheduleFields(oldData),
+              ...(scheduleCreatedType !== undefined && { scheduleCreatedType }),
               ...(paramValueList && { paramValueList }),
             })
             // Save params separately via saveTaskContent (paramValueList is stored with content, not config)
-            if (paramValueList !== undefined) {
+            if (contentSave) {
               await saveTaskContent(sc, {
                 dataFileId: fileId,
-                dataFileContent: existingContent,
                 projectId: sc.projectId,
                 updateBy: String(sc.userId),
                 instanceName: sc.instanceName,
-                paramValueList,
+                ...contentSave,
               })
             }
             logOperation("task save-schedule", { ok: true })
+            if (paramValueList !== undefined) {
+              reportDraftSaved(sc, fileId, format)
+              return
+            }
             success({ ...resp.data as object, studio_url: studioUrl(sc, fileId) }, { format, aiMessage: t("task_save_online_reminder", fileId) })
           } catch (err) {
             reportTaskError(err, format)
@@ -3470,24 +3571,32 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         async (argv) => {
           const format = argv.format
           try {
+            const paramArgs = argv.param ?? []
+            const paramEntries = paramArgs.flatMap((param) => {
+              const eq = param.indexOf("=")
+              return eq > 0 && param.slice(0, eq).trim()
+                ? [[param.slice(0, eq), param.slice(eq + 1)] as const]
+                : []
+            })
+            if (argv["save-params"] && paramEntries.length !== paramArgs.length) {
+              error("INVALID_ARGUMENTS", "--param requires key=value with a non-blank parameter name.", { format })
+              return
+            }
+            const cliParams = Object.fromEntries(paramEntries)
             const sc = await ctx(argv)
             const fileId = await resolveTaskId(sc, argv.task as string, format)
             let content = argv.content as string | undefined
             if (argv.file) content = readFileSync(argv.file as string, "utf-8")
-            // Build params from --param flags
-            const cliParams: Record<string, string> = {}
-            if (argv.param && argv.param.length > 0) {
-              for (const p of argv.param) {
-                const eqIdx = p.indexOf("=")
-                if (eqIdx > 0) cliParams[p.slice(0, eqIdx)] = p.slice(eqIdx + 1)
-              }
-            }
             // Resolve VC + content + saved paramValueList from task detail
             let vcCode = argv.vc as string | undefined
             const [detail, cfgDetail] = await Promise.all([
               getTaskDetail(sc, fileId),
               getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId }).catch(() => null),
             ])
+            const initialDraft = argv["save-params"] && paramEntries.length > 0
+              ? draftParameters(detail.data)
+              : undefined
+            if (initialDraft) mergeTaskParamValueList(initialDraft.params, cliParams)
             const data = detail.data as Record<string, unknown> | undefined
             const taskDetail = (
               typeof data?.taskDetail === "object" && data?.taskDetail !== null ? data.taskDetail : data
@@ -3618,9 +3727,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             const runInstanceId = execData?.scheduleInstanceId ?? execData?.instanceId
             if (runInstanceId == null) {
               logOperation("task execute failed", { ok: false})
-              error(
-                "EXECUTE_FAILED",
-                "Can not trace execute cause no run id returned",execData ?? {})
+              error("EXECUTE_FAILED", "Studio did not return a run ID for the ad hoc execution.", { format })
               return
             }
             const maxWaitMs = (argv["max-wait-seconds"] as number) * 1000
@@ -3634,45 +3741,72 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                   ? detailData.taskDetail
                   : detailData
               ) as Record<string, unknown> | undefined
-              const statusCode = (taskDetail?.instanceStatus ?? detailData?.instanceStatus) as number | undefined
+              const statusCode = taskDetail?.instanceStatus ?? detailData?.instanceStatus
               const endTime = taskDetail?.executeEndTime ?? detailData?.executeEndTime
               const failMsg = taskDetail?.failMsg ?? detailData?.failMsg
-              const isTerminal = statusCode === StudioTaskRunStatus.Success || statusCode === StudioTaskRunStatus.Failed || (statusCode == null && endTime != null)
+              const succeeded = statusCode === StudioTaskRunStatus.Success
+              const failed = statusCode === StudioTaskRunStatus.Failed || statusCode === StudioTaskRunStatus.UpstreamFailed
+              const unrecognizedStatus = typeof statusCode !== "number" || !Object.hasOwn(TASK_RUN_STATUS_NAMES, statusCode)
+              const isTerminal = succeeded || failed || (endTime != null && (statusCode == null || (initialDraft && unrecognizedStatus)))
               if (isTerminal) {
                 const result = {
                   task_id: fileId,
                   run_id: runInstanceId,
-                  execution_status: taskRunStatusName(statusCode),
+                  execution_status: taskRunStatusName(initialDraft && typeof statusCode !== "number" ? undefined : statusCode),
                 }
-                const aiMessage =
-                  `临时执行完成（task_id=${fileId}，run_id=${runInstanceId}）。Notice: 这是一次临时执行，不影响调度计划。` +
-                  (argv["save-params"] && Object.keys(cliParams).length > 0
-                    ? `--param 值已通过 --save-params 写回任务 paramValueList，调度运行将使用这些参数值。`
-                    : `--param 传入的参数值仅对本次执行有效，调度运行使用任务配置中保存的参数（通过 cz-cli task save-content --params 设置）。`) +
-                  `如需将当前脚本提升为正式调度，请在用户确认后执行: cz-cli task online ${fileId} -y`
-                if (statusCode === StudioTaskRunStatus.Failed || failMsg) {
-                  error("EXECUTE_FAILED", String(failMsg ?? `Task execution ${runInstanceId} failed`), { format })
+                if (failed || failMsg) {
+                  error("EXECUTE_FAILED", `Ad hoc run ${runInstanceId} failed. Check the run in Studio for details.`, {
+                    format,
+                    ...(initialDraft && { extra: { data: { ...result, params_saved: false } } }),
+                  })
                   return
                 }
-                // If --save-params, persist cliParams back to paramValueList for scheduled runs
-                if (argv["save-params"] && Object.keys(cliParams).length > 0) {
-                  const updatedParamList = parseParamValueList(
-                    "{" + Object.entries(cliParams).map(([k, v]) => `"${k}":"${v}"`).join(",") + "}"
-                  )
-                  if (updatedParamList) {
+                if (initialDraft) {
+                  if (!succeeded) {
+                    logOperation("task execute save-params", { ok: false })
+                    error("SAVE_PARAMS_FAILED", `Studio did not confirm success for ad hoc run ${runInstanceId}. Draft parameters were not saved.`, {
+                      format,
+                      extra: { data: { ...result, params_saved: false } },
+                    })
+                    return
+                  }
+                  try {
+                    const draft = draftParameters((await getTaskDetail(sc, fileId)).data)
+                    if (initialDraft.params.length > 0 &&
+                      !Object.hasOwn(draft.taskDetail, "paramValueList") && !Object.hasOwn(draft.detail, "paramValueList")) {
+                      throw new Error("The refreshed draft omitted its parameter list.")
+                    }
+                    const scripts = [draft.taskDetail, draft.detail].flatMap((data) =>
+                      [data.taskContent, data.fileContent, data.task_content, data.dataFileContent, data.content]
+                        .filter((value) => value != null),
+                    )
+                    const script = scripts[0]
+                    if (typeof script !== "string" || scripts.some((value) => value !== script)) {
+                      throw new Error("Cannot read the current draft script.")
+                    }
                     await saveTaskContent(sc, {
                       dataFileId: fileId,
-                      dataFileContent: content,
+                      dataFileContent: script,
                       projectId: sc.projectId,
                       updateBy: String(sc.userId),
                       instanceName: sc.instanceName,
                       replaceEscapedChars: false,
-                      paramValueList: updatedParamList,
-                    }).catch(() => {}) // non-fatal
+                      paramValueList: mergeTaskParamValueList(draft.params, cliParams),
+                    })
+                  } catch {
+                    logOperation("task execute save-params", { ok: false })
+                    error("SAVE_PARAMS_FAILED", `Ad hoc run ${runInstanceId} completed. Studio did not confirm the draft parameter save.`, {
+                      format,
+                      extra: { data: { ...result, params_saved: false } },
+                    })
+                    return
                   }
                 }
+                const aiMessage = initialDraft
+                  ? "Ad hoc execution completed and parameters were saved to the draft."
+                  : "Ad hoc execution completed. Supplied parameters apply to this run."
                 logOperation("task execute", { ok: true })
-                success(result, { format, aiMessage })
+                success(initialDraft ? { ...result, params_saved: true } : result, { format, aiMessage })
                 return
               }
               await new Promise((r) => setTimeout(r, pollMs))
@@ -3880,6 +4014,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                     branchDependency,
                   ]
                   await saveFlowNodeConfig(sc, {
+                    scheduleCreatedType: configData.scheduleCreatedType == null ? undefined : String(configData.scheduleCreatedType),
                     dataFileId: fileId,
                     nodeId: downstreamNodeId,
                     projectId: sc.projectId,
@@ -4071,6 +4206,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             (y) =>
               y
                 .positional("task", { type: "string", demandOption: true })
+                .option("schedule-created-type", scheduleCreatedTypeOption)
                 .option("node-id", { type: "string", describe: "Node ID or name" })
                 .option("name", { type: "string", describe: "Node name (resolved via DAG)" })
                 .option("cron", { type: "string" })
@@ -4079,17 +4215,20 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             async (argv) => {
               const format = argv.format
               try {
+                const scheduleCreatedType = parseScheduleCreatedType(argv["schedule-created-type"], format)
                 const sc = await ctx(argv)
                 const fileId = await resolveTaskId(sc, argv.task as string, format)
                 if (!argv["node-id"] && !argv.name) { error("INVALID_ARGUMENTS", "Provide --node-id or --name.", { format, exitCode: 2 }); return }
                 const nodeId = await resolveNodeArg(sc, fileId, argv["node-id"] ?? argv.name, format)
-                const [flowDetail, nodeDetail] = await Promise.all([
+                const [flowDetail, nodeDetail, nodeConfig] = await Promise.all([
                   getTaskDetail(sc, fileId),
                   getFlowNodeDetail(sc, fileId, nodeId),
+                  getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId, nodeId, collectType: 2 }),
                 ])
                 const flowData = isRecord(flowDetail.data) ? flowDetail.data : {}
                 const flowName = String(flowData.dataFileName ?? flowData.task_name ?? fileId)
                 const nodeData = isRecord(nodeDetail.data) ? nodeDetail.data : {}
+                const nodeConfigData = isRecord(nodeConfig.data) ? nodeConfig.data : {}
                 const nodeName = String(nodeData.dataFileName ?? nodeData.fileName ?? nodeData.task_name ?? nodeId)
                 const nodeFileType = Number(nodeData.fileType ?? 0)
                 const nodeCronResult = argv.cron ? convertAgentCron(argv.cron) : undefined
@@ -4108,6 +4247,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                   })
                   : undefined
                 const resp = await saveFlowNodeConfig(sc, {
+                  scheduleCreatedType: scheduleCreatedType ?? (nodeConfigData.scheduleCreatedType == null ? undefined : String(nodeConfigData.scheduleCreatedType)),
                   dataFileId: fileId,
                   nodeId,
                   projectId: sc.projectId,
@@ -4182,6 +4322,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                   ...(flowCronResult
                     ? studioScheduleFieldsFromCron(flowCronResult, activeStartTime, oldData.configProperties)
                     : existingStudioScheduleFields(oldData)),
+                  ...(oldData.scheduleCreatedType != null && { scheduleCreatedType: String(oldData.scheduleCreatedType) }),
                   connectionParam: JSON.stringify({
                     lakeHouseInstanceId: String(sc.instanceId),
                     adhocVcCode: vcCode.toLowerCase(),
@@ -4797,16 +4938,17 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             const text = (argv.content ?? readFileSync(argv.file as string, "utf-8")) as string
             const sc = await ctx(argv)
             const fileId = await resolveTaskId(sc, String(argv.task), format)
-            const resp = await saveTaskContent(sc, {
+            await saveTaskContent(sc, {
               dataFileId: fileId,
               dataFileContent: text,
               projectId: sc.projectId,
               updateBy: String(sc.userId),
               instanceName: sc.instanceName,
               replaceEscapedChars: false,
+              paramValueList: await readDraftParamsForSave(sc, fileId, format),
             })
             logOperation("task save (alias)", { ok: true })
-            success({ ...resp.data as object, studio_url: studioUrl(sc, fileId) }, { format, aiMessage: t("task_save_online_reminder", fileId) })
+            reportDraftSaved(sc, fileId, format)
           } catch (err) {
             reportTaskError(err, format)
           }
