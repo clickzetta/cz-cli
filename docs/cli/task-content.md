@@ -25,6 +25,15 @@ change encrypted or referenced parameters. An empty object leaves the parameters
 intact. To clear the list, use `--clear-params`. The two options are mutually
 exclusive.
 
+Each `--param-type` takes one `key=type` argument. Use
+`--param-type key=type` or `--param-type=key=type` before or after the task
+target, and repeat the flag for additional overrides. With the inline form,
+the CLI also accepts one matching pair of literal single or double quotes around
+the entire `key=type` value. The CLI rejects any
+missing or blank value before contacting Studio, including when another
+occurrence is valid. This applies to `task save-content`, `task create-setup`,
+`task save-config`, `task execute`, and `task flow node-save`.
+
 The command saves draft script content without writing scheduling fields. The
 read and save are separate requests, so concurrent edits can race with a save.
 Draft save debug logs redact parameter lists. Command telemetry redacts the

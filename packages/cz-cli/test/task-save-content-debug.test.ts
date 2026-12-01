@@ -624,6 +624,95 @@ const trailingKey = "synthetic-trailing-param-key"
 const trailingValue = "synthetic-trailing-param-value"
 
 test.each([
+  { flag: `--param-type="${trailingKey}=manual"`, key: trailingKey },
+  { flag: `--paramType='${trailingKey}=manual'`, key: trailingKey },
+  { flag: `--param-type=" ${trailingKey} =\tmanual "`, key: ` ${trailingKey} ` },
+])("param-type accepts literal inline quotes and redacts telemetry (%j)", async ({ flag, key }) => {
+  const result = await runTask([
+    "save-content", "123", flag, "--content", "SELECT 1", "--params", JSON.stringify({ [key]: "$[yyyyMM]" }),
+  ], true, true)
+  expect(result.code, result.stdout + result.stderr).toBe(0)
+  expect(saves).toEqual([expect.objectContaining({
+    dataFileId: 123,
+    paramValueList: expect.arrayContaining([
+      expect.objectContaining({ paramKey: key, paramType: "manual", paramValue: "$[yyyyMM]" }),
+    ]),
+  })])
+  expect(result.commandLogs).toHaveLength(1)
+  const log = result.commandLogs[0]
+  const record = JSON.parse(log).resourceLogs[0].scopeLogs[0].logRecords[0]
+  expect(record.attributes).toContainEqual({ key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } })
+  expect(log).not.toContain(trailingKey)
+})
+
+test.each(["manual", "synthetic-invalid-param-type"])("param-type telemetry redacts a spaced dash-prefixed key (%s)", async (type) => {
+  const key = "-2024synthetic-payroll"
+  const value = "$[yyyyMM]"
+  const result = await runTask([
+    "save-content", "--param-type", `${key}=${type}`, "123", "--content", "SELECT 1",
+    "--params", JSON.stringify({ [key]: value }),
+  ], true, true)
+  if (type === "manual") {
+    expect(result.code, result.stdout + result.stderr).toBe(0)
+    expect(saves).toEqual([expect.objectContaining({
+      dataFileId: 123,
+      dataFileContent: "SELECT 1",
+      paramValueList: expect.arrayContaining([
+        expect.objectContaining({ paramKey: key, paramType: "manual", paramValue: value }),
+      ]),
+    })])
+  }
+  if (type !== "manual") {
+    expect(result.code).toBe(1)
+    expect(JSON.parse(result.stdout).error.code).toBe("INVALID_ARGUMENTS")
+    expect(requests).toEqual(["/v1/logs"])
+  }
+  expect(result.commandLogs).toHaveLength(1)
+  const log = result.commandLogs[0]
+  const record = JSON.parse(log).resourceLogs[0].scopeLogs[0].logRecords[0]
+  expect(record.attributes).toEqual(expect.arrayContaining([
+    { key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } },
+    { key: "cz_cli.command.arg._positional", value: { stringValue: "123 SELECT 1 test json" } },
+  ]))
+  expect(log).not.toContain(key.slice(1))
+  expect(log).not.toContain(`"stringValue":${JSON.stringify(type)}`)
+  if (type !== "manual") expect(log).not.toContain(type)
+  expect(log).not.toContain(value)
+})
+
+test.each([
+  { args: [`--param-type="${trailingKey}=manual'`], code: "INVALID_ARGUMENTS" },
+  { args: [`--param-type= "${trailingKey}=manual" `], code: "INVALID_ARGUMENTS" },
+  { args: ["--param-type", `"${trailingKey}=manual"`], code: "INVALID_ARGUMENTS" },
+  { args: [`--param-type="'${trailingKey}=manual'"`], code: "INVALID_ARGUMENTS" },
+  { args: ['--param-type=""', `--param-type="${trailingKey}=manual"`], code: "INVALID_ARGUMENTS" },
+  { args: [`--param-type="${trailingKey}=${telemetryValue}"`, `--param-type="${trailingKey}=manual"`], code: "INVALID_ARGUMENTS" },
+  { args: ["--paramType", `${trailingKey}=manual`, "--param-type"], code: "USAGE_ERROR" },
+  { args: [`--paramType.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
+  { args: [`--param-type.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
+  { args: [`--no-paramType.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
+  { args: [`--paramType=${trailingKey}=manual`, "--no-param-type"], code: "INVALID_ARGUMENTS" },
+  { args: ["--no-paramType", `--param-type=${trailingKey}=manual`], code: "INVALID_ARGUMENTS" },
+])("param-type diagnostic and telemetry redaction (%j)", async (input) => {
+  const result = await runTask(["save-config", "123", ...input.args], true, true)
+  expect(result.code).not.toBe(0)
+  expect(JSON.parse(result.stdout).error).toMatchObject({ code: input.code, message: expect.stringContaining("--param-type") })
+  expect(requests).toEqual(["/v1/logs"])
+  expect(result.commandLogs).toHaveLength(1)
+  const log = result.commandLogs[0]
+  const record = JSON.parse(log).resourceLogs[0].scopeLogs[0].logRecords[0]
+  expect(record.attributes).toContainEqual({ key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } })
+  if (input.code === "USAGE_ERROR") {
+    expect(record.attributes.filter((attr: { key: string }) => attr.key.startsWith("cz_cli.command.arg."))).toEqual([
+      { key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } },
+    ])
+  }
+  for (const marker of [trailingKey, telemetryValue]) {
+    expect(result.stdout + result.stderr + log).not.toContain(marker)
+  }
+})
+
+test.each([
   ["save-config", "param", ["--param"]],
   ["save-config", "param", ["--param", "--param"]],
   ["save-config", "param", [`--param=example=${telemetryValue}`, "--param"]],

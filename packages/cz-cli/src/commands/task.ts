@@ -187,9 +187,8 @@ function parseExplicitParamType(value: unknown): ExplicitParamType | null {
 
 function parseParamTypeFlags(raw: unknown): Record<string, ExplicitParamType> | null {
   if (raw === undefined) return {}
-  if (!Array.isArray(raw)) return null
   const entries: [string, ExplicitParamType][] = []
-  for (const item of raw) {
+  for (const item of Array.isArray(raw) ? raw : [raw]) {
     if (typeof item !== "string") return null
     const eq = item.indexOf("=")
     if (eq <= 0) return null
@@ -2209,7 +2208,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("cron", { type: "string", describe: "Cron expression — ClickZetta 7-field format: sec min hr day month weekday year. e.g. '0 30 9 * * ? *' = daily 09:30, '0 0/5 * * * ? *' = every 5 min. Omit for manual-only tasks." })
             .option("vc", { type: "string", describe: "Virtual cluster code, e.g. CZCODE_DI. Use 'cz-cli --vcluster <vc>' to set globally for the session." })
             .option("params", { type: "string", describe: 'Runtime parameters JSON. Values can be strings or {"paramValue":"$[yyyyMMdd,-2d]","paramType":"manual|system|auto"}. Plain values starting with "$[" or matching system param names are auto-detected as system.' })
-            .option("param-type", { type: "array", string: true, describe: "Set explicit paramType for a parameter in --params: key=manual|system|auto (can repeat)" })
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a parameter in --params: key=manual|system|auto (can repeat)" })
             .option("datasource", { type: "string", describe: "JDBC datasource name or ID to bind (JDBC tasks only)" })
             .option("database", { type: "string", describe: "JDBC database/schema name (JDBC tasks only)" })
             .option("description", { type: "string", describe: "Task description" }),
@@ -2607,7 +2606,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("clear-params", { type: "boolean", describe: "Remove all runtime parameters. Conflicts with --params and --param-type." })
             .conflicts("clear-params", ["params", "param-type"])
             .option("params", { type: "string", describe: 'Merge runtime parameters by key. Values can be strings or {"paramValue":"$[yyyyMMdd,-2d]","paramType":"manual|system|auto"} (omit paramValue to change only paramType on an existing param).' })
-            .option("param-type", { type: "array", string: true, describe: "Set explicit paramType for a parameter: key=manual|system|auto (can repeat)" })
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a parameter: key=manual|system|auto (can repeat)" })
             .option("datasource", { type: "string", describe: "JDBC datasource name or ID to bind (auto-resolves dsType)" })
             .option("database", { type: "string", describe: "JDBC database/schema name to USE after connecting" }),
         async (argv) => {
@@ -3032,7 +3031,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("outputs", { type: "string", choices: ["keep", "replace", "clear"], describe: "Output table action" })
             .option("output-tables", { type: "string", describe: "Output tables JSON array, e.g. '[{\"outputTableName\":\"ws.table\",\"refTableName\":\"ws.public.table\"}]'" })
             .option("param", { type: "array", string: true, describe: "Set task param: key=value (can repeat)" })
-            .option("param-type", { type: "array", string: true, describe: "Set explicit paramType for a parameter: key=manual|system|auto (can repeat)" }),
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a parameter: key=manual|system|auto (can repeat)" }),
         async (argv) => {
           const format = argv.format
           try {
@@ -3487,7 +3486,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("content", { type: "string", describe: "Override script content" })
             .option("file", { alias: "f", type: "string", describe: "Read override content from file" })
             .option("param", { type: "array", string: true, describe: "Parameter KEY=VALUE" })
-            .option("param-type", { type: "array", string: true, describe: "Set explicit paramType when used with --save-params: key=manual|system|auto (can repeat)" })
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType when used with --save-params: key=manual|system|auto (can repeat)" })
             .option("datasource", { type: "string", describe: "Datasource name or ID for JDBC tasks (auto-resolved from task config if omitted)" })
             .option("database", { type: "string", describe: "Database/schema to USE for JDBC tasks (auto-resolved from task config if omitted)" })
             .option("max-wait-seconds", {
@@ -4055,7 +4054,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                 .option("content", { type: "string" })
                 .option("file", { alias: "f", type: "string" })
                 .option("param", { type: "array", string: true, describe: "Set param with manual default value (ref=0): key=value. Re-save replaces ALL params — include all desired params each time." })
-                .option("param-type", { type: "array", string: true, describe: "Set explicit paramType for a --param entry: key=manual|system|auto (can repeat)" })
+                .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a --param entry: key=manual|system|auto (can repeat)" })
                 .option("flow-param", { type: "array", string: true, describe: "Set param inherited from parent flow (ref=2): key only, no value. At runtime, value comes from flow execution params." })
                 .option("output-param", { type: "array", string: true, describe: "Declare this node's output param: key (defaults to '_output'). Value is $[output]. Downstream nodes reference it via --input-param." })
                 .option("input-param", { type: "array", string: true, describe: "Set input param from an upstream node's output: key=upstreamNodeName. The upstream node name is resolved to a dependency id via the flow DAG." }),

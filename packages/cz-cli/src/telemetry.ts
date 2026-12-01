@@ -144,8 +144,10 @@ export function parseTrackingArgs(rawArgs: string[]): {
       break
     }
     if (paramFlag) {
+      // yargs nargs: 1 can consume a dash-prefixed first value for --param-type.
+      if (/^--param-?type$/i.test(arg) && rawArgs[i + 1] !== undefined) secretValues.add(i + 1)
       const malformedSpacedFlag = paramFlag[1] !== "--" && paramFlag[2] !== "="
-      // yargs consumes consecutive values for --param/--param-type, even after an inline value.
+      // Mask consecutive fragments of either parameter option, including after an inline value.
       for (let j = i + 1; j < rawArgs.length; j++) {
         const value = rawArgs[j]
         const firstMalformedValue = malformedSpacedFlag && j === i + 1
@@ -181,10 +183,13 @@ export function parseTrackingArgs(rawArgs: string[]): {
       args.params = "<redacted>"
       continue
     }
-    const paramFlag = arg.match(TASK_PARAM_FLAG) ?? arg.match(TASK_PARAM_TYPE_FLAG)
+    if (TASK_PARAM_TYPE_FLAG.test(arg)) {
+      args["param-type"] = "<redacted>"
+      continue
+    }
+    const paramFlag = arg.match(TASK_PARAM_FLAG)
     if (paramFlag) {
-      const attrKey = TASK_PARAM_TYPE_FLAG.test(arg) ? "param-type" : "param"
-      args[attrKey] = paramFlag[1] !== "--" || paramFlag[2] === "." || eqIdx > 0 || secretValues.has(i + 1) ? "<redacted>" : "true"
+      args.param = paramFlag[1] !== "--" || paramFlag[2] === "." || eqIdx > 0 || secretValues.has(i + 1) ? "<redacted>" : "true"
       continue
     }
     if (eqIdx > 0) {
