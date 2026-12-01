@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { onStudio, requireTestHome, stubStudioContext } from "./support/cz-fixtures.js"
+import { onFetch, onStudio, requireTestHome, stubStudioContext } from "./support/cz-fixtures.js"
 import { execute } from "../src/execute.ts"
 
 const saved: Record<string, unknown>[] = []
+const requests: string[] = []
 const parameters = [
   { encrypt: true, id: "1001", ignore: false, paramKey: "secret_ref", paramType: "manual", ref: 3, extraMetadata: "preserve" },
   { encrypt: false, id: "1002", ignore: true, paramKey: "month", paramType: "manual", paramValue: "$[yyyyMM, -1mon]", ref: 0, extraMetadata: { preserve: true } },
@@ -16,6 +17,14 @@ const draft: { data: unknown; code: number } = { data: {}, code: 0 }
 
 beforeEach(() => {
   saved.length = 0
+  requests.length = 0
+  onFetch({
+    match(url) {
+      requests.push(new URL(url).pathname)
+      return false
+    },
+    respond: () => undefined,
+  })
   draft.code = 0
   draft.data = { fileType: 6, paramValueList: structuredClone(parameters), scheduleConfig: schedule }
   writeFileSync(join(requireTestHome(), ".clickzetta", "profiles.toml"), "[profiles.test]\npat = 'test-pat'\nworkspace = 'ws'\ninstance = 'inst'\n")
@@ -235,4 +244,102 @@ describe("task save-content parameter preservation", () => {
     expect(rDotted.exitCode).toBe(2)
     expect(rDotted.output).not.toContain("bizdate")
   })
+})
+
+describe("--param-type occurrence validation", () => {
+  const content = "SELECT 1"
+  const values = { month: "$[yyyyMM, -1mon]", bizdate: "$[yyyyMMdd, -2d]" }
+  const paramArgs = ["--param", `month=${values.month}`, "--param", `bizdate=${values.bizdate}`]
+  const targetName = "synthetic-task"
+  const createRequests: unknown[] = []
+  const runRequests: unknown[] = []
+
+  beforeEach(() => {
+    createRequests.length = 0
+    runRequests.length = 0
+    draft.data = { fileType: 4, fileContent: content, paramValueList: parameters }
+    onStudio("/ide-admin/v1/dataFileConfiguration/getFileConfigurationDetail", () => ({
+      code: 0,
+      data: { schemaName: "public", etlVcCode: "DEFAULT", etlVcId: "1" },
+    }))
+    onStudio("/clickzetta-lakeconsole/api/v1/vcluster/list", () => ({
+      code: 0,
+      data: [{ id: "1", name: "DEFAULT", type: "GENERAL" }],
+    }))
+    onStudio("/ide-admin/v1/ai/mcp/listFiles", () => ({ code: 0, data: { list: [] } }))
+    onStudio("/ide-admin/v1/dataFile/addAndReturnId", (body) => {
+      createRequests.push(body)
+      return { code: 0, data: 456 }
+    })
+    onStudio("/ide-admin/v1/adhoc/execute", (body) => {
+      runRequests.push(body)
+      return { code: 0, data: { scheduleInstanceId: 456 } }
+    })
+    onStudio("/ide-admin/v1/taskInst/getDetail", () => ({ code: 0, data: { instanceStatus: 1 } }))
+  })
+
+  for (const entry of [
+    { command: "save-content", target: "123", options: ["--content", content, "--params", JSON.stringify(values)], writes: 1 },
+    { command: "create-setup", target: targetName, options: ["--folder", "10", "--type", "SQL", "--content", content, "--params", JSON.stringify(values)], writes: 1 },
+    { command: "save-config", target: "123", options: paramArgs, writes: 2 },
+    { command: "execute", target: "123", options: ["--vc", "DEFAULT", "--save-params", "--poll-interval", "0", ...paramArgs], writes: 1 },
+    { command: "flow node-save", target: "123", options: ["--node-id", "789", "--content", content, ...paramArgs], writes: 1 },
+  ]) {
+    test.each([
+      { label: "equals before target", before: ["--param-type=month=manual"], after: [], repeated: false },
+      { label: "space before target", before: ["--param-type", "month=manual"], after: [], repeated: false },
+      { label: "equals after target", before: [], after: ["--param-type=month=manual"], repeated: false },
+      { label: "space after target", before: [], after: ["--param-type", "month=manual"], repeated: false },
+      { label: "distinct repeated keys", before: ["--param-type", "month=manual"], after: ["--param-type=bizdate=auto"], repeated: true },
+    ])(`task ${entry.command} accepts $label`, async (input) => {
+      const result = await execute(`task ${entry.command}`, [
+        ...input.before, entry.target, ...input.after, ...entry.options, "--format", "json",
+      ])
+      expect(result.exitCode, result.output).toBe(0)
+      expect(saved).toHaveLength(entry.writes)
+      const create = entry.command === "create-setup"
+      const node = entry.command === "flow node-save"
+      if (create) {
+        expect(createRequests).toEqual([expect.objectContaining({ dataFileName: targetName, dataFolderId: 10 })])
+      }
+      if (entry.command === "execute") {
+        expect(runRequests).toEqual([expect.objectContaining({ dataFileId: 123, params: { ...values, toString: "keep" } })])
+      }
+      const month = { paramKey: "month", paramValue: values.month, paramType: "manual" }
+      const bizdate = { paramKey: "bizdate", paramValue: values.bizdate, paramType: input.repeated ? "auto" : "system" }
+      const expected = create || node
+        ? [month, bizdate].map((param) => expect.objectContaining({
+          ...param, id: expect.any(String), encrypt: false, ignore: false, ref: 0,
+        }))
+        : [parameters[0], { ...parameters[1], ...month }, parameters[2], { ...parameters[3], ...bizdate }]
+      for (const request of saved) {
+        expect(request).toMatchObject({
+          dataFileId: create ? 456 : 123,
+          ...(node && { nodeId: 789, collectType: 2 }),
+          paramValueList: expected,
+        })
+      }
+      expect(saved.at(-1)?.dataFileContent).toBe(content)
+    })
+
+    test.each([
+      { label: "bare", args: ["--param-type"], code: "USAGE_ERROR" },
+      { label: "bare after valid", args: ["--param-type=month=manual", "--param-type"], code: "USAGE_ERROR" },
+      { label: "empty equals", args: ["--param-type="], code: "INVALID_ARGUMENTS" },
+      { label: "empty token", args: ["--param-type", ""], code: "INVALID_ARGUMENTS" },
+      { label: "whitespace", args: ["--param-type", " \t "], code: "INVALID_ARGUMENTS" },
+      { label: "valid after empty", args: ["--param-type=", "--param-type", "month=manual"], code: "INVALID_ARGUMENTS" },
+    ])(`task ${entry.command} rejects $label without HTTP`, async (input) => {
+      const result = await execute(`task ${entry.command}`, [
+        entry.target, ...entry.options, ...input.args, "--format", "json",
+      ])
+      expect(requests).toEqual([])
+      expect(result.exitCode).not.toBe(0)
+      if (input.code === "USAGE_ERROR") expect(result.exitCode).toBe(2)
+      expect(JSON.parse(result.output).error).toMatchObject({
+        code: input.code,
+        message: expect.stringContaining("--param-type"),
+      })
+    })
+  }
 })

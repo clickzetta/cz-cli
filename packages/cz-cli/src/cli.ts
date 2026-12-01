@@ -5,7 +5,7 @@ import { withClickZettaProfileOption } from "./clickzetta-profile-option.js"
 import { suggestClosest } from "./suggest.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
 import { UsageError } from "./usage-error.js"
-import { TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAM_TYPE_USAGE, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
+import { isMissingTaskParamTypeValue, TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAM_TYPE_USAGE, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
 import type { CliArgs } from "./connection/config.js"
 
 export interface GlobalArgs extends CliArgs {
@@ -46,7 +46,8 @@ function collapseDuplicateScalars(argv: Record<string, unknown>, instance: unkno
     if (key === "_" || key === "$0" || key === "--") continue
     if (Array.isArray(value) && !declaredArrays.has(key) && value.length > 1) {
       // Task scheduling rejects repeated activation modes.
-      if (kebab(key) === "schedule-created-type") continue
+      // Each task parameter type occurrence must be validated.
+      if (kebab(key) === "schedule-created-type" || kebab(key) === "param-type") continue
       argv[key] = value[value.length - 1]
     }
   }
@@ -366,6 +367,7 @@ export function createCli(args: string[]) {
     }, /* applyBeforeValidation */ true)
     .strict()
     .fail((msg, err, failYargs) => {
+      if (isMissingTaskParamTypeValue(err)) err = new UsageError(TASK_PARAM_TYPE_USAGE)
       // Our own validators (see the check() above) report through UsageError so
       // they get the USAGE_ERROR envelope; anything else is a real exception and
       // must keep propagating rather than being relabelled as bad usage.

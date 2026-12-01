@@ -624,6 +624,32 @@ const trailingKey = "synthetic-trailing-param-key"
 const trailingValue = "synthetic-trailing-param-value"
 
 test.each([
+  { args: ["--paramType", `${trailingKey}=manual`, "--param-type"], code: "USAGE_ERROR" },
+  { args: [`--paramType.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
+  { args: [`--param-type.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
+  { args: [`--no-paramType.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
+  { args: [`--paramType=${trailingKey}=manual`, "--no-param-type"], code: "INVALID_ARGUMENTS" },
+  { args: ["--no-paramType", `--param-type=${trailingKey}=manual`], code: "INVALID_ARGUMENTS" },
+])("param-type diagnostic and telemetry redaction (%j)", async (input) => {
+  const result = await runTask(["save-config", "123", ...input.args], true, true)
+  expect(result.code).not.toBe(0)
+  expect(JSON.parse(result.stdout).error).toMatchObject({ code: input.code, message: expect.stringContaining("--param-type") })
+  expect(requests).toEqual(["/v1/logs"])
+  expect(result.commandLogs).toHaveLength(1)
+  const log = result.commandLogs[0]
+  const record = JSON.parse(log).resourceLogs[0].scopeLogs[0].logRecords[0]
+  expect(record.attributes).toContainEqual({ key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } })
+  if (input.code === "USAGE_ERROR") {
+    expect(record.attributes.filter((attr: { key: string }) => attr.key.startsWith("cz_cli.command.arg."))).toEqual([
+      { key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } },
+    ])
+  }
+  for (const marker of [trailingKey, telemetryValue]) {
+    expect(result.stdout + result.stderr + log).not.toContain(marker)
+  }
+})
+
+test.each([
   ["save-config", "param", ["--param"]],
   ["save-config", "param", ["--param", "--param"]],
   ["save-config", "param", [`--param=example=${telemetryValue}`, "--param"]],
