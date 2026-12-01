@@ -114,6 +114,15 @@ describe("task cdc lookup", () => {
     expect(bodies).toHaveLength(0)
   })
 
+  test("rejects non-positive or fractional --page before any request", async () => {
+    for (const bad of ["0", "-1", "1.5"]) {
+      const r = await execute(`task cdc lookup --datasource crm_master --table users --page ${bad}`)
+      expect(r.exitCode).toBe(2)
+      expect((parse(r).error as Record<string, unknown>).code).toBe("INVALID_ARGUMENTS")
+    }
+    expect(bodies).toHaveLength(0)
+  })
+
   test("requires --datasource and --table", async () => {
     expect((await execute("task cdc lookup --table users")).exitCode).not.toBe(0)
     expect((await execute("task cdc lookup --datasource crm_master")).exitCode).not.toBe(0)

@@ -635,6 +635,11 @@ function registerCdcCommands(cdcYargs: Argv<GlobalArgs>): Argv<GlobalArgs> {
       async (argv) => {
         const format = argv.format
         try {
+          const page = argv.page as number
+          if (!Number.isSafeInteger(page) || page < 1) {
+            error("INVALID_ARGUMENTS", "--page must be a positive integer", { format, exitCode: 2 })
+            return
+          }
           const pageSize = argv["page-size"] as number
           if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) {
             error("INVALID_ARGUMENTS", "--page-size must be between 1 and 200", { format, exitCode: 2 })
@@ -648,7 +653,7 @@ function registerCdcCommands(cdcYargs: Argv<GlobalArgs>): Argv<GlobalArgs> {
             sourceDb: exact(argv.db),
             sourceSchema: exact(argv.schema),
             sourceTable: { type: TABLE_MATCH_TYPES[argv.match as string]!, value: String(argv.table) },
-            page: argv.page as number,
+            page,
             pageSize,
           })
           const data = resp.data ?? {}

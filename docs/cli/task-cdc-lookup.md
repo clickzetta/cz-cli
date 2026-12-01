@@ -6,12 +6,12 @@
 
 - `--datasource` takes a name or an ID and is resolved with the tenant-wide datasource search.
 - `--db` and `--schema` match exactly; `--match` sets how `--table` is matched (`exact`, `like` for contains, `prefix`, `suffix`).
-- `--page-size` must be between 1 and 200; the command checks that before any request.
+- `--page` must be a positive integer and `--page-size` must be between 1 and 200; both are checked before any request.
 - Only the source side is queried. The backend also filters by target database, schema and table; this command does not expose that.
 
 ## Output
 
-One row per source table and pipeline that syncs it, so a table synced by two pipelines takes two rows. The message reports `showing X of Y rows`, where `Y` is the total of rows, not of tables. No row means no pipeline syncs the table, and the message says so.
+One row per source table and pipeline that syncs it, so a table synced by two pipelines takes two rows. The message reports `showing X of Y rows`, where `Y` is the total of rows, not of tables. Zero total rows means no pipeline syncs the table; a page past the end returns an empty list while keeping the backend total.
 
 Row fields: `task_id`, `task_name`, `pipeline_type`, `pipeline_status`, `datasource_id`, `source_db`, `source_schema`, `source_table`, `target_db`, `target_schema`, `target_table` and `snapshot_task_status`.
 
