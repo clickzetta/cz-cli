@@ -27,7 +27,9 @@ exclusive.
 
 Each `--param-type` takes one `key=type` argument. Use
 `--param-type key=type` or `--param-type=key=type` before or after the task
-target, and repeat the flag for additional overrides. The CLI rejects any
+target, and repeat the flag for additional overrides. With the inline form,
+the CLI also accepts one matching pair of literal single or double quotes around
+the entire `key=type` value. The CLI rejects any
 missing or blank value before contacting Studio, including when another
 occurrence is valid. This applies to `task save-content`, `task create-setup`,
 `task save-config`, `task execute`, and `task flow node-save`.

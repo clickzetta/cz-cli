@@ -623,6 +623,28 @@ const telemetryValue = "synthetic-command-param-value"
 const trailingKey = "synthetic-trailing-param-key"
 const trailingValue = "synthetic-trailing-param-value"
 
+test.each([
+  { flag: `--param-type="${trailingKey}=manual"`, key: trailingKey },
+  { flag: `--paramType='${trailingKey}=manual'`, key: trailingKey },
+  { flag: `--param-type=" ${trailingKey} =\tmanual "`, key: ` ${trailingKey} ` },
+])("param-type accepts literal inline quotes and redacts telemetry (%j)", async ({ flag, key }) => {
+  const result = await runTask([
+    "save-content", "123", flag, "--content", "SELECT 1", "--params", JSON.stringify({ [key]: "$[yyyyMM]" }),
+  ], true, true)
+  expect(result.code, result.stdout + result.stderr).toBe(0)
+  expect(saves).toEqual([expect.objectContaining({
+    dataFileId: 123,
+    paramValueList: expect.arrayContaining([
+      expect.objectContaining({ paramKey: key, paramType: "manual", paramValue: "$[yyyyMM]" }),
+    ]),
+  })])
+  expect(result.commandLogs).toHaveLength(1)
+  const log = result.commandLogs[0]
+  const record = JSON.parse(log).resourceLogs[0].scopeLogs[0].logRecords[0]
+  expect(record.attributes).toContainEqual({ key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } })
+  expect(log).not.toContain(trailingKey)
+})
+
 test.each(["manual", "synthetic-invalid-param-type"])("param-type telemetry redacts a spaced dash-prefixed key (%s)", async (type) => {
   const key = "-2024synthetic-payroll"
   const value = "$[yyyyMM]"
@@ -659,6 +681,12 @@ test.each(["manual", "synthetic-invalid-param-type"])("param-type telemetry reda
 })
 
 test.each([
+  { args: [`--param-type="${trailingKey}=manual'`], code: "INVALID_ARGUMENTS" },
+  { args: [`--param-type= "${trailingKey}=manual" `], code: "INVALID_ARGUMENTS" },
+  { args: ["--param-type", `"${trailingKey}=manual"`], code: "INVALID_ARGUMENTS" },
+  { args: [`--param-type="'${trailingKey}=manual'"`], code: "INVALID_ARGUMENTS" },
+  { args: ['--param-type=""', `--param-type="${trailingKey}=manual"`], code: "INVALID_ARGUMENTS" },
+  { args: [`--param-type="${trailingKey}=${telemetryValue}"`, `--param-type="${trailingKey}=manual"`], code: "INVALID_ARGUMENTS" },
   { args: ["--paramType", `${trailingKey}=manual`, "--param-type"], code: "USAGE_ERROR" },
   { args: [`--paramType.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
   { args: [`--param-type.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },

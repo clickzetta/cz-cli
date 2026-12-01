@@ -235,7 +235,12 @@ export function createCli(args: string[]) {
     const flag = arg.match(TASK_PARAM_TYPE_FLAG)
     return flag?.[1] === "--" && flag[2] === "."
   })
-  const cli = withClickZettaProfileOption(yargs(coalesceJsonArrayOptionArgs(args)))
+  // yargs strips one pair of literal quotes from inline array values, but
+  // keeps them with nargs: 1. Restore that behavior for task parameter types.
+  const parserArgs = hasParamType && args[commandTokenIndex(args)] === "task"
+    ? [...options.map((arg) => arg.replace(/^(--(?:param-type|paramType)=)(["'])([\s\S]*)\2$/, "$1$3")), ...args.slice(options.length)]
+    : args
+  const cli = withClickZettaProfileOption(yargs(coalesceJsonArrayOptionArgs(parserArgs)))
   Object.defineProperty(cli, INVOCATION_ARGS_KEY, {
     value: args,
     enumerable: false,
