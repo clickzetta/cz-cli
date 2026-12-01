@@ -257,6 +257,7 @@ export async function resolveDatasource(
   sc: StudioConfig,
   nameOrId: string,
   expectedType?: number,
+  options?: { exactName: boolean },
 ): Promise<ResolvedDatasource> {
   const typeMatches = (ds: Record<string, unknown>) =>
     expectedType === undefined || Number(ds.dsType) === expectedType
@@ -289,7 +290,7 @@ export async function resolveDatasource(
   }
 
   // No exact name match.
-  if (list.length === 0) {
+  if (options?.exactName || list.length === 0) {
     const typeNote = expectedType !== undefined ? ` of type ${dsTypeLabel(expectedType)}` : ""
     handledError("DATASOURCE_NOT_FOUND", `Datasource '${nameOrId}'${typeNote} not found.`)
   }
@@ -845,7 +846,8 @@ export function registerDatasourceCommand(cli: Argv<GlobalArgs>): void {
           y
             .positional("name", { type: "string", demandOption: true, describe: "Datasource name" })
             .option("type", { type: "string", demandOption: true, describe: `Datasource type: ${Object.keys(DS_TYPE_MAP).join(", ")}, or the numeric code` })
-            .option("params-file", { type: "string", demandOption: true, describe: "JSON object of connection params (hosts, username, password, SSL fields ...); '-' reads stdin. Kept out of argv so secrets do not reach shell history" })
+            // A plain string option leaves a separate "-" token as a positional in yargs.
+            .option("params-file", { type: "string", nargs: 1, demandOption: true, describe: "JSON object of connection params (hosts, username, password, SSL fields ...); '-' reads stdin. Kept out of argv so secrets do not reach shell history" })
             .option("description", { type: "string", describe: "Datasource description" }),
         async (argv) => {
           const format = argv.format
@@ -876,17 +878,17 @@ export function registerDatasourceCommand(cli: Argv<GlobalArgs>): void {
       // ── delete ────────────────────────────────────────────────────────
       .command(
         "delete <datasource>",
-        "[🔴 DESTRUCTIVE] Delete a data source by name or id. Requires confirmation; the backend refuses when tasks still use it.",
+        "[🔴 DESTRUCTIVE] Delete a data source by exact name or numeric ID. Requires confirmation. The backend refuses when tasks still use it.",
         (y) =>
           y
-            .positional("datasource", { type: "string", demandOption: true, describe: "Datasource name or ID" })
+            .positional("datasource", { type: "string", demandOption: true, describe: "Exact datasource name or numeric ID" })
             .option("yes", { alias: "y", type: "boolean", default: false, describe: "Skip confirmation" }),
         async (argv) => {
           const format = argv.format
           const t0 = Date.now()
           try {
             const sc = await getStudioContext(argv)
-            const ds = await resolveDatasource(sc, argv.datasource as string)
+            const ds = await resolveDatasource(sc, argv.datasource as string, undefined, { exactName: true })
             if (!argv.yes) {
               const ok = await confirm(`Delete datasource '${ds.name}' (id=${ds.id})? This is irreversible.`)
               if (!ok) {
