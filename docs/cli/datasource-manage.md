@@ -7,13 +7,13 @@
 `datasource create <name> --type <type> --params-file <file> [--description <text>]`
 
 - The datasource is bound to the current workspace only. It is not opened to other workspaces.
-- The connection params come from a JSON file, or from stdin with `--params-file -`. They are never read from argv, so credentials stay out of shell history and process lists.
+- Pass a JSON file path with `--params-file <file>` or pipe JSON to stdin with `--params-file -` or `--params-file=-`. The command reads the JSON from the file or stdin, keeping credentials out of shell history and process lists.
 - `dsName` and `dsDesc` in the params file are replaced by the command's name and description, so the top-level fields and the connection params of one request never disagree. The description is also written into the connection params, because the Studio edit page fills its form from them.
 - The command does not test connectivity. Run `datasource test` afterwards.
 
 ### Credential handling
 
-- Credentials are sent as given and the backend stores them unencrypted. The Studio web page encrypts them before saving (`ENCv2:` values); this command does not. Reading works either way, because a value without the `ENCv2:` prefix that does not decrypt is used as it is. This is the current backend behavior and was accepted as the documented limitation on 2026-11-18; encrypting in the CLI needs the datasource public key, which only the OpenAPI `getPublicKey` call returns and that call requires an AK/SK.
+- The CLI sends credentials as given and the backend stores them unencrypted. The Studio web page encrypts credentials before saving them as `ENCv2:` values. The backend uses a value as given when it lacks the `ENCv2:` prefix and decryption fails. Encryption in the CLI would require the datasource public key from the OpenAPI `getPublicKey` call, which requires an AK/SK. [Maintainer review](https://github.com/clickzetta/cz-cli/pull/217#pullrequestreview-6126292390)
 - When the params contain credential fields, the command writes a warning to stderr. The warning never contains a value.
 - `--debug` logs the request path and headers but not the body (`body=<redacted>`). The request itself is unchanged.
 - A params file that is not a JSON object fails with `INVALID_PARAMS` and a fixed message. The parser's own error is never shown, because it can quote the value it stopped at.
@@ -21,7 +21,9 @@
 
 ## delete
 
-`datasource delete <datasource> [-y]` asks for confirmation unless `-y` is given. The backend refuses when tasks still use the datasource. On the dev environment the admin service answers 404 to the task-usage check, so the delete fails there; this is a backend deployment issue.
+`datasource delete <datasource> [-y]` requires an exact datasource name or a numeric ID. A name with no exact match returns `DATASOURCE_NOT_FOUND` before a delete request, even with `-y`. If multiple datasources share the exact name, use the numeric ID.
+
+The command asks for confirmation unless `-y` is given. The backend refuses when tasks still use the datasource. In the dev environment the admin service returns 404 for the task-usage check, so delete fails there due to a backend deployment issue.
 
 ## upload-file
 
