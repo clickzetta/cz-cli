@@ -5,7 +5,7 @@ import { withClickZettaProfileOption } from "./clickzetta-profile-option.js"
 import { suggestClosest } from "./suggest.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
 import { UsageError } from "./usage-error.js"
-import { TASK_PARAM_FLAG, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
+import { TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAM_TYPE_USAGE, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
 import type { CliArgs } from "./connection/config.js"
 
 export interface GlobalArgs extends CliArgs {
@@ -219,6 +219,7 @@ export const INVOCATION_ARGS_KEY = "__czInvocationArgs"
 export function createCli(args: string[]) {
   const hasParams = args.some((arg) => TASK_PARAMS_FLAG.test(arg))
   const hasParam = args.some((arg) => TASK_PARAM_FLAG.test(arg))
+  const hasParamType = args.some((arg) => TASK_PARAM_TYPE_FLAG.test(arg))
   const optionEnd = args.indexOf("--")
   const options = optionEnd < 0 ? args : args.slice(0, optionEnd)
   const hasDottedParams = options.some((arg) => {
@@ -227,6 +228,10 @@ export function createCli(args: string[]) {
   })
   const hasDottedParam = options.some((arg) => {
     const flag = arg.match(TASK_PARAM_FLAG)
+    return flag?.[1] === "--" && flag[2] === "."
+  })
+  const hasDottedParamType = options.some((arg) => {
+    const flag = arg.match(TASK_PARAM_TYPE_FLAG)
     return flag?.[1] === "--" && flag[2] === "."
   })
   const cli = withClickZettaProfileOption(yargs(coalesceJsonArrayOptionArgs(args)))
@@ -339,6 +344,7 @@ export function createCli(args: string[]) {
     .check((argv) => {
       if (hasDottedParams) throw new UsageError(TASK_PARAMS_USAGE)
       if (hasDottedParam) throw new UsageError(TASK_PARAM_USAGE)
+      if (hasDottedParamType) throw new UsageError(TASK_PARAM_TYPE_USAGE)
       const invalid = new Set<string>()
       for (const [key, value] of Object.entries(argv)) {
         if (key === "_" || key === "$0" || key === "--") continue
@@ -377,8 +383,8 @@ export function createCli(args: string[]) {
         throw new SubcommandHelpShown()
       }
       // Yargs can quote stray parameter fragments in its diagnostics.
-      const redactParams = !err && (hasParams || hasParam)
-      if (redactParams) msg = hasParams ? TASK_PARAMS_USAGE : TASK_PARAM_USAGE
+      const redactParams = !err && (hasParams || hasParam || hasParamType)
+      if (redactParams) msg = hasParams ? TASK_PARAMS_USAGE : hasParam ? TASK_PARAM_USAGE : TASK_PARAM_TYPE_USAGE
       // A UsageError carries OUR message, already complete. Running it through the
       // scan below could append "Did you mean '--limit'?" to a message about a
       // perfectly valid flag, because the scan only looks at the raw tokens.

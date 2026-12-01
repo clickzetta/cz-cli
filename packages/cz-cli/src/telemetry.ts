@@ -3,7 +3,7 @@ import { OTEL_DEFAULTS } from "./otel-defaults.js"
 import { VERSION } from "./version.js"
 import { currentTraceContext } from "./trace.js"
 import { redactSql } from "./logger.js"
-import { TASK_PARAM_FLAG, TASK_PARAMS_FLAG } from "./task-param-args.js"
+import { TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAMS_FLAG } from "./task-param-args.js"
 
 /**
  * CLI flag names whose values must never be exfiltrated via telemetry.
@@ -137,7 +137,7 @@ export function parseTrackingArgs(rawArgs: string[]): {
       }
       continue
     }
-    const paramFlag = arg.match(TASK_PARAM_FLAG)
+    const paramFlag = arg.match(TASK_PARAM_FLAG) ?? arg.match(TASK_PARAM_TYPE_FLAG)
     if (paramFlag?.[2] === ".") {
       // Reject dotted syntax without collecting its key, value, or trailing fragments.
       for (let j = i + 1; j < rawArgs.length; j++) secretValues.add(j)
@@ -145,7 +145,7 @@ export function parseTrackingArgs(rawArgs: string[]): {
     }
     if (paramFlag) {
       const malformedSpacedFlag = paramFlag[1] !== "--" && paramFlag[2] !== "="
-      // yargs consumes consecutive values for --param, even after an inline value.
+      // yargs consumes consecutive values for --param/--param-type, even after an inline value.
       for (let j = i + 1; j < rawArgs.length; j++) {
         const value = rawArgs[j]
         const firstMalformedValue = malformedSpacedFlag && j === i + 1
@@ -181,9 +181,10 @@ export function parseTrackingArgs(rawArgs: string[]): {
       args.params = "<redacted>"
       continue
     }
-    const paramFlag = arg.match(TASK_PARAM_FLAG)
+    const paramFlag = arg.match(TASK_PARAM_FLAG) ?? arg.match(TASK_PARAM_TYPE_FLAG)
     if (paramFlag) {
-      args.param = paramFlag[1] !== "--" || paramFlag[2] === "." || eqIdx > 0 || secretValues.has(i + 1) ? "<redacted>" : "true"
+      const attrKey = TASK_PARAM_TYPE_FLAG.test(arg) ? "param-type" : "param"
+      args[attrKey] = paramFlag[1] !== "--" || paramFlag[2] === "." || eqIdx > 0 || secretValues.has(i + 1) ? "<redacted>" : "true"
       continue
     }
     if (eqIdx > 0) {

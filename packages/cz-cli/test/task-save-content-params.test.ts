@@ -24,7 +24,13 @@ beforeEach(() => {
   onStudio("/ide-admin/v1/dataFileConfiguration/saveDataFileConfiguration", (body) => {
     const request = body as Record<string, unknown>
     saved.push(request)
-    draft.data = { fileType: 6, paramValueList: request.paramValueList ?? null, scheduleConfig: schedule }
+    const prev = draft.data as Record<string, unknown> | null | undefined
+    draft.data = {
+      fileType: prev?.fileType ?? 6,
+      ...(prev?.fileContent !== undefined && { fileContent: request.dataFileContent ?? prev.fileContent }),
+      paramValueList: request.paramValueList ?? null,
+      scheduleConfig: schedule,
+    }
     return { code: 0, data: { message: "Draft saved" } }
   })
 })
@@ -121,5 +127,112 @@ describe("task save-content parameter preservation", () => {
     expect(result.exitCode).not.toBe(0)
     expect(saved).toHaveLength(0)
     expect(result.output).not.toContain("test-sensitive-value")
+  })
+
+  test("sets explicit paramType on $[yyyyMMdd, -2d] via --params object and --param-type in save-content", async () => {
+    draft.data = {
+      fileType: 6,
+      fileContent: "SELECT '${bizdate}'",
+      paramValueList: [
+        { encrypt: false, id: "2001", ignore: false, paramKey: "bizdate", paramType: "system", paramValue: "$[yyyyMMdd, -2d]", ref: 0 },
+      ],
+      scheduleConfig: schedule,
+    }
+
+    const r1 = await execute("task save-content 123", ["--content", "SELECT '${bizdate}'", "--params", '{"bizdate":{"paramType":"manual"}}'])
+    expect(r1.exitCode).toBe(0)
+    expect(saved[0]?.paramValueList).toEqual([
+      { encrypt: false, id: "2001", ignore: false, paramKey: "bizdate", paramType: "manual", paramValue: "$[yyyyMMdd, -2d]", ref: 0 },
+    ])
+
+    const r2 = await execute("task save-content 123", ["--content", "SELECT '${bizdate}'", "--params", '{"bizdate":"$[yyyyMMdd, -2d]"}', "--param-type", "bizdate=system"])
+    expect(r2.exitCode).toBe(0)
+    expect(saved[1]?.paramValueList).toEqual([
+      { encrypt: false, id: "2001", ignore: false, paramKey: "bizdate", paramType: "system", paramValue: "$[yyyyMMdd, -2d]", ref: 0 },
+    ])
+
+    const r3 = await execute("task save-content 123", ["--content", "SELECT '${bizdate}'", "--param-type", "bizdate=manual"])
+    expect(r3.exitCode).toBe(0)
+    expect(saved[2]?.paramValueList).toEqual([
+      { encrypt: false, id: "2001", ignore: false, paramKey: "bizdate", paramType: "manual", paramValue: "$[yyyyMMdd, -2d]", ref: 0 },
+    ])
+  })
+
+  test("rejects --param-type for unknown or protected params and conflicting clear-params", async () => {
+    expect((await execute("task save-content 123", ["--content", "SELECT 1", "--clear-params", "--param-type", "bizdate=manual"])).exitCode).not.toBe(0)
+    expect((await execute("task save-content 123", ["--content", "SELECT 1", "--param-type", "bizdate=bogus"])).exitCode).not.toBe(0)
+    expect((await execute("task save-content 123", ["--content", "SELECT 1", "--param-type", "missing=manual"])).exitCode).not.toBe(0)
+    expect((await execute("task save-content 123", ["--content", "SELECT 1", "--param-type", "secret_ref=manual"])).exitCode).not.toBe(0)
+    expect(saved).toHaveLength(0)
+  })
+
+  test("save-config --param-type flips system to manual while preserving $[yyyyMMdd, -2d]", async () => {
+    draft.data = {
+      fileType: 4,
+      fileContent: "SELECT '${bizdate}'",
+      paramValueList: [
+        { encrypt: false, id: "3001", ignore: false, paramKey: "bizdate", paramType: "system", paramValue: "$[yyyyMMdd, -2d]", ref: 0 },
+      ],
+      scheduleConfig: schedule,
+    }
+    onStudio("/ide-admin/v1/dataFileConfiguration/getFileConfigurationDetail", () => ({
+      code: 0,
+      data: { schemaName: "public", etlVcCode: "DEFAULT", etlVcId: "1" },
+    }))
+    onStudio("/clickzetta-lakeconsole/api/v1/vcluster/list", () => ({
+      code: 0,
+      data: [{ id: "1", name: "DEFAULT", type: "GENERAL" }],
+    }))
+
+    const r1 = await execute("task save-config 123", ["--param-type", "bizdate=manual"])
+    expect(r1.exitCode, r1.output).toBe(0)
+    expect(saved).toHaveLength(2)
+    expect(saved[0]).toMatchObject({
+      onlySaveContent: 0,
+      paramValueList: [{ encrypt: false, id: "3001", ignore: false, paramKey: "bizdate", paramType: "manual", paramValue: "$[yyyyMMdd, -2d]", ref: 0 }],
+    })
+    expect(saved[1]).toMatchObject({
+      onlySaveContent: 1,
+      dataFileContent: "SELECT '${bizdate}'",
+      paramValueList: [{ encrypt: false, id: "3001", ignore: false, paramKey: "bizdate", paramType: "manual", paramValue: "$[yyyyMMdd, -2d]", ref: 0 }],
+    })
+
+    const r2 = await execute("task save-config 123", ["--param", "bizdate=$[yyyyMMdd, -1d]", "--param-type", "bizdate=manual"])
+    expect(r2.exitCode, r2.output).toBe(0)
+    expect(saved[3]).toMatchObject({
+      onlySaveContent: 1,
+      paramValueList: [{ encrypt: false, id: "3001", ignore: false, paramKey: "bizdate", paramType: "manual", paramValue: "$[yyyyMMdd, -1d]", ref: 0 }],
+    })
+  })
+
+  test("create-setup and flow node-save honor explicit --param-type on $[...] expressions", async () => {
+    onStudio("/ide-admin/v1/ai/mcp/listFiles", () => ({ code: 0, data: { list: [] } }))
+    onStudio("/ide-admin/v1/dataFile/addAndReturnId", () => ({ code: 0, data: 456 }))
+
+    const rCreate = await execute("task create-setup my_task", [
+      "--folder", "10", "--type", "SQL", "--content", "SELECT '${bizdate}'",
+      "--params", '{"bizdate":{"paramValue":"$[yyyyMMdd, -2d]","paramType":"manual"}}',
+    ])
+    expect(rCreate.exitCode, rCreate.output).toBe(0)
+    expect(saved[0]).toMatchObject({
+      dataFileId: 456,
+      paramValueList: [expect.objectContaining({ paramKey: "bizdate", paramValue: "$[yyyyMMdd, -2d]", paramType: "manual" })],
+    })
+
+    draft.data = { fileType: 4, fileContent: "SELECT '${bizdate}'", paramValueList: [] }
+    const rNode = await execute("task flow node-save 123", [
+      "--node-id", "789", "--param", "bizdate=$[yyyyMMdd, -2d]", "--param-type", "bizdate=manual",
+    ])
+    expect(rNode.exitCode, rNode.output).toBe(0)
+    expect(saved[1]).toMatchObject({
+      dataFileId: 123,
+      nodeId: 789,
+      collectType: 2,
+      paramValueList: [expect.objectContaining({ paramKey: "bizdate", paramValue: "$[yyyyMMdd, -2d]", paramType: "manual" })],
+    })
+
+    const rDotted = await execute("task save-config 123", ["--param-type.bizdate=manual"])
+    expect(rDotted.exitCode).toBe(2)
+    expect(rDotted.output).not.toContain("bizdate")
   })
 })

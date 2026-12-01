@@ -121,12 +121,14 @@ test("parseTrackingArgs redacts malformed parameter flags before generic flag co
   const result = parseTrackingArgs([
     "task", "save-content", "123", "--debug",
     "-params", `{"month":"${opaque}"}`, "---param", `--${opaque}`, `month=${opaque}`,
+    "--param-type", `${opaque}=manual`,
     "--poll-interval", "5",
   ])
   expect(result.args).toMatchObject({
     debug: "true",
     params: "<redacted>",
     param: "<redacted>",
+    "param-type": "<redacted>",
     "poll-interval": "5",
   })
   expect(JSON.stringify(result)).not.toContain(opaque)

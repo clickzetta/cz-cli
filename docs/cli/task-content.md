@@ -12,7 +12,11 @@ Studio-only task types require Studio configuration when using `save-content`.
 
 `--params '{"month":"$[yyyyMM]"}'` merges ordinary parameter values by key. The
 command preserves existing IDs, other metadata, and unrelated parameters.
-Parameter names must contain a non-whitespace character. Both `save-content` and
+To set `paramType` explicitly (for example keeping `"manual"` on a `$[...]`
+expression), pass `{"month":{"paramValue":"$[yyyyMM]","paramType":"manual"}}`
+(or omit `paramValue` on `save-content` to change only `paramType` on an
+existing parameter) or pass `--param-type month=manual`. Accepted types are
+`manual`, `system`, and `auto`. Parameter names must contain a non-whitespace character. Both `save-content` and
 `create-setup` reject incomplete objects before making Studio requests. They
 still accept complete objects whose quotes were escaped or stripped by Windows
 shells, including `{label:}` for an empty string. Pass the complete object as one
@@ -24,10 +28,10 @@ exclusive.
 The command saves draft script content without writing scheduling fields. The
 read and save are separate requests, so concurrent edits can race with a save.
 Draft save debug logs redact parameter lists. Command telemetry redacts the
-payloads of `--param` and `--params` in argument attributes. On a usage rejection
-with either option present, telemetry keeps only the parameter redaction markers
+payloads of `--param`, `--param-type`, and `--params` in argument attributes. On a usage rejection
+with any parameter option present, telemetry keeps only the parameter redaction markers
 among argument attributes, including for bare or repeated flags. Dotted flags
-such as `--param.month` are rejected and redacted. Errors from the Studio draft
+such as `--param.month` and `--param-type.month` are rejected and redacted. Errors from the Studio draft
 read and save endpoints report status information without displaying server
 response text that could contain parameter values. On success, both content-save
 commands return a local `Draft saved` acknowledgement and the Studio URL.
