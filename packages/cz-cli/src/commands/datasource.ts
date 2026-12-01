@@ -65,15 +65,21 @@ const API = {
 const URL_KEYS = ["jdbcUrl", "url", "uri", "bootstrapServers", "hosts", "hostPortList", "hostAndPorts", "endpoint", "metaStoreSlbUrl", "metaStoreUrl"]
 
 /** Address of a datasource: the first address-like connection param, host lists joined by ",". */
-export function datasourceUrl(connectionParams: unknown): string | undefined {
+export function datasourceUrl(connectionParams: unknown, options?: { maskSecrets: boolean }): string | undefined {
   const parsed = typeof connectionParams === "string" ? tryParseJson(connectionParams) : connectionParams
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
   const params = parsed as Record<string, unknown>
-  const address = URL_KEYS.map((key) => params[key])
-    .map((value) => (Array.isArray(value) ? value.filter((item) => typeof item === "string" && item).join(",") : value))
-    .find((value): value is string => typeof value === "string" && value !== "")
-  if (address) return address
-  return typeof params.host === "string" && params.host ? (params.port ? `${params.host}:${params.port}` : params.host) : undefined
+  for (const key of URL_KEYS) {
+    const value = params[key]
+    if (typeof value === "string" && value) return options?.maskSecrets ? maskSecretString(value) : value
+    if (!Array.isArray(value)) continue
+    const addresses = value.filter((item): item is string => typeof item === "string" && item !== "")
+    // The string masker treats its input as one address, which may contain commas of its own.
+    if (addresses.length) return (options?.maskSecrets ? addresses.map(maskSecretString) : addresses).join(",")
+  }
+  if (typeof params.host !== "string" || !params.host) return undefined
+  const address = params.port ? `${params.host}:${params.port}` : params.host
+  return options?.maskSecrets ? maskSecretString(address) : address
 }
 
 /**
@@ -675,13 +681,12 @@ export function registerDatasourceCommand(cli: Argv<GlobalArgs>): void {
             const unknownScope = list.filter((ds) => datasourceScope(ds.relatedProjectIds, sc.projectId) === "unknown").length
             const total = (data.total as number | undefined) ?? list.length
             const rows = list.map((ds) => {
-              const url = datasourceUrl(ds.connectionParams)
               return {
                 id: ds.id ?? ds.dsId,
                 name: ds.dsName ?? ds.name,
                 type: DS_TYPE_NAMES[Number(ds.dsType)] ?? ds.dsType,
                 status: ds.status,
-                url: argv["show-secrets"] ? url : maskSecrets(url),
+                url: datasourceUrl(ds.connectionParams, { maskSecrets: !argv["show-secrets"] }),
                 // Rows of other workspaces are filtered out above, so this is shared, workspace or unknown.
                 scope: datasourceScope(ds.relatedProjectIds, sc.projectId),
                 tenantId: ds.tenantId ?? sc.tenantId,
