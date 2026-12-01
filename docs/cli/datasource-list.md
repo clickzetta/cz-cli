@@ -14,7 +14,7 @@
 
 ## Fields
 
-`id`, `name`, `type`, `status`, `url`, `scope`, `tenantId`, `instanceId`, `connectionParams` (a JSON string) and `testFailedReason`.
+`id`, `name`, `type`, `status`, `url`, `scope`, `tenantId`, `instanceId`, `connectionParams` (object or JSON string, preserving the backend shape) and `testFailedReason`.
 
 `url` is the first address-like connection param, in this order: `jdbcUrl`, `url`, `uri`, `bootstrapServers`, `hosts`, `hostPortList`, `hostAndPorts`, `endpoint`, `metaStoreSlbUrl`, `metaStoreUrl`, then `host[:port]`. Lists are joined with commas. HBase, DynamoDB and SharePoint have no address param, so `url` is absent for them.
 
