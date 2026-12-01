@@ -16,7 +16,7 @@ let queryResult: { list: Record<string, unknown>[]; total: number } = { list: []
 const mirrorRow = {
   taskPipelineId: 9001, taskName: "cdc_crm", taskType: 283, pipelineType: 1, pipelineStatus: 2,
   datasourceId: 1201, sourceDb: "crm", sourceSchema: "crm", sourceTable: "users",
-  targetDb: "gaotu_warehouse", targetSchema: "ods", targetTable: "ods_crm_users_rt",
+  targetDb: "analytics_warehouse", targetSchema: "ods", targetTable: "ods_crm_users_rt",
   snapshotTaskId: 5, snapshotTaskStatus: 8,
 }
 
@@ -86,7 +86,7 @@ describe("task cdc lookup", () => {
     expect(rows[0]).toEqual({
       task_id: 9001, task_name: "cdc_crm", pipeline_type: "MULTI_TABLE_MIRROR", pipeline_status: 2,
       datasource_id: 1201, source_db: "crm", source_schema: "crm", source_table: "users",
-      target_db: "gaotu_warehouse", target_schema: "ods", target_table: "ods_crm_users_rt",
+      target_db: "analytics_warehouse", target_schema: "ods", target_table: "ods_crm_users_rt",
       snapshot_task_status: 8,
     })
     expect(rows.map((row) => row.pipeline_type)).toEqual(["MULTI_TABLE_MIRROR", "MULTI_TABLE_MERGE", "DATABASE_MIRROR"])
