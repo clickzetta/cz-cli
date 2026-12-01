@@ -26,6 +26,6 @@ The assertions run after the login identity, the instance and the workspace are 
 
 ## Masking
 
-`connectionParams` and `url` are masked by default (`********`). `--show-secrets` shows the plaintext for that invocation only; the output may then contain credentials.
+`connectionParams` and `url` are masked by default (`********`). When the selected address param is an array, the command masks each entry before joining the entries into `url`. `--show-secrets` shows the plaintext for that invocation only, so the output may contain credentials.
 
 Sources: [command](../../packages/cz-cli/src/commands/datasource.ts), [scope tests](../../packages/cz-cli/test/datasource-list-scope.test.ts), [masking tests](../../packages/cz-cli/test/datasource-list-secrets.test.ts).

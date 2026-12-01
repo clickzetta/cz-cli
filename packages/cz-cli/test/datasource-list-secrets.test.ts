@@ -19,6 +19,13 @@ const OSS_SK = "{{SECRET_r9i0yaj2}}"
 const MYSQL_PW = "{{SECRET_qptpg0qa}}"
 const JSON_PW = "{{SECRET_m4k7qz2p}}"
 const ARRAY_PW = "{{SECRET_w9e5rt8u}}"
+const HOST_USERINFO_PW = "synthetic-userinfo-password"
+const HOST_QUERY_PW = "synthetic-query-password"
+const HOSTS = [
+  `redis://user:${HOST_USERINFO_PW}@cache-a.example.com:6379`,
+  `redis://cache-b.example.com:6379?password=${HOST_QUERY_PW}`,
+  "cache-c.example.com:6379",
+]
 
 beforeEach(() => {
   clearTokenCache()
@@ -48,8 +55,12 @@ beforeEach(() => {
           password: "{{SECRET_qptpg0qa}}",
           uri: "mongodb://u:{{SECRET_r9i0yaj2}}@h1:27017,h2:27017/db?replicaSet=rs0",
         } },
+        { id: 906, dsName: "cache_hosts", status: 1, connectionParams: {
+          hosts: HOSTS,
+          endpoint: "fallback.example.com",
+        } },
       ],
-      total: 5,
+      total: 6,
     }))
 })
 
@@ -120,6 +131,22 @@ describe("datasource list secret masking", () => {
     expect(r.output).not.toContain("{{SECRET_r9i0yaj2}}")
   })
 
+  test("masks each address before joining the derived url", async () => {
+    const r = await execute("datasource list")
+    expect(r.exitCode).toBe(0)
+    const data = json(r).data as Record<string, unknown>[]
+    const row = data.find((row) => row.name === "cache_hosts")
+    const masked = [
+      "redis://user:********@cache-a.example.com:6379",
+      "redis://cache-b.example.com:6379?password=********",
+      "cache-c.example.com:6379",
+    ]
+    expect(row?.connectionParams).toEqual({ hosts: masked, endpoint: "fallback.example.com" })
+    expect(row?.url).toBe(masked.join(","))
+    expect(r.output).not.toContain(HOST_USERINFO_PW)
+    expect(r.output).not.toContain(HOST_QUERY_PW)
+  })
+
   test("--show-secrets reveals plaintext without confirmation", async () => {
     const r = await execute("datasource list --show-secrets")
     expect(r.exitCode).toBe(0)
@@ -128,6 +155,10 @@ describe("datasource list secret masking", () => {
     expect(oss.access_key_id).toBe(OSS_AK)
     expect(oss.access_key_secret).toBe(OSS_SK)
     expect(oss.endpoint).toBe("oss-cn-hangzhou.example.com")
+
+    const row = data.find((row) => row.name === "cache_hosts")
+    expect(row?.connectionParams).toEqual({ hosts: HOSTS, endpoint: "fallback.example.com" })
+    expect(row?.url).toBe(HOSTS.join(","))
   })
 
   test("--show-secrets works with --format text", async () => {
