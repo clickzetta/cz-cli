@@ -144,6 +144,8 @@ export function parseTrackingArgs(rawArgs: string[]): {
       break
     }
     if (paramFlag) {
+      // yargs nargs: 1 can consume a dash-prefixed first value for --param-type.
+      if (/^--param-?type$/i.test(arg) && rawArgs[i + 1] !== undefined) secretValues.add(i + 1)
       const malformedSpacedFlag = paramFlag[1] !== "--" && paramFlag[2] !== "="
       // Mask consecutive fragments of either parameter option, including after an inline value.
       for (let j = i + 1; j < rawArgs.length; j++) {

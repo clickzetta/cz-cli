@@ -623,6 +623,41 @@ const telemetryValue = "synthetic-command-param-value"
 const trailingKey = "synthetic-trailing-param-key"
 const trailingValue = "synthetic-trailing-param-value"
 
+test.each(["manual", "synthetic-invalid-param-type"])("param-type telemetry redacts a spaced dash-prefixed key (%s)", async (type) => {
+  const key = "-2024synthetic-payroll"
+  const value = "$[yyyyMM]"
+  const result = await runTask([
+    "save-content", "--param-type", `${key}=${type}`, "123", "--content", "SELECT 1",
+    "--params", JSON.stringify({ [key]: value }),
+  ], true, true)
+  if (type === "manual") {
+    expect(result.code, result.stdout + result.stderr).toBe(0)
+    expect(saves).toEqual([expect.objectContaining({
+      dataFileId: 123,
+      dataFileContent: "SELECT 1",
+      paramValueList: expect.arrayContaining([
+        expect.objectContaining({ paramKey: key, paramType: "manual", paramValue: value }),
+      ]),
+    })])
+  }
+  if (type !== "manual") {
+    expect(result.code).toBe(1)
+    expect(JSON.parse(result.stdout).error.code).toBe("INVALID_ARGUMENTS")
+    expect(requests).toEqual(["/v1/logs"])
+  }
+  expect(result.commandLogs).toHaveLength(1)
+  const log = result.commandLogs[0]
+  const record = JSON.parse(log).resourceLogs[0].scopeLogs[0].logRecords[0]
+  expect(record.attributes).toEqual(expect.arrayContaining([
+    { key: "cz_cli.command.arg.param-type", value: { stringValue: "<redacted>" } },
+    { key: "cz_cli.command.arg._positional", value: { stringValue: "123 SELECT 1 test json" } },
+  ]))
+  expect(log).not.toContain(key.slice(1))
+  expect(log).not.toContain(`"stringValue":${JSON.stringify(type)}`)
+  if (type !== "manual") expect(log).not.toContain(type)
+  expect(log).not.toContain(value)
+})
+
 test.each([
   { args: ["--paramType", `${trailingKey}=manual`, "--param-type"], code: "USAGE_ERROR" },
   { args: [`--paramType.${trailingKey}=${telemetryValue}`], code: "USAGE_ERROR" },
