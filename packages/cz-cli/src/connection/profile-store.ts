@@ -758,6 +758,7 @@ function profileOAuthPointer(profile: Record<string, unknown> | undefined): stri
  * Token values are never logged.
  */
 export function makeProfileTokenStore(profileName: string | undefined, oauthId?: string): TokenStore {
+  let loadedSharedId: string | undefined
   return {
     load(): AuthToken | undefined {
       try {
@@ -773,7 +774,11 @@ export function makeProfileTokenStore(profileName: string | undefined, oauthId?:
           const shared = (data.oauth ?? {}) as Record<string, unknown>
           const entry = shared[id] as Record<string, unknown> | undefined
           const parsed = parseOAuthEntry(entry)
-          if (parsed) return parsed
+          if (parsed) {
+            loadedSharedId = id
+            return parsed
+          }
+          loadedSharedId = undefined
         }
 
         // Legacy fallback: inline [profiles.<name>.oauth.<key>] object.
@@ -796,10 +801,27 @@ export function makeProfileTokenStore(profileName: string | undefined, oauthId?:
         const file = profilesFile()
         withFileLockSync(`${file}.lock`, () => {
           const data = parseTOML(readFileSync(file, "utf-8")) as Record<string, unknown>
+          const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
+          const shared = (data.oauth ?? {}) as Record<string, unknown>
           const name = resolveProfileName(data, profileName)
+
+          // When refreshing a previously loaded shared session (`!oauthId`), refuse
+          // to resurrect `[oauth.<id>]` if a concurrent `auth logout` (including
+          // `--keep-profiles`) or `profile delete` removed the session while the
+          // token exchange was in flight.
+          if (!oauthId && loadedSharedId !== undefined) {
+            const currentProfile = name ? profiles[name] : undefined
+            if (
+              !currentProfile ||
+              profileOAuthPointer(currentProfile) !== loadedSharedId ||
+              parseOAuthEntry(shared[loadedSharedId] as Record<string, unknown> | undefined) === undefined
+            ) {
+              loadedSharedId = undefined
+              throw sessionLoggedOutError()
+            }
+          }
           if (!name) return
 
-          const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
           const profile = profiles[name] ?? {}
 
           // Resolve the shared id: explicit (provisioning) > the profile's existing
@@ -827,9 +849,9 @@ export function makeProfileTokenStore(profileName: string | undefined, oauthId?:
             return
           }
 
-          const shared = (data.oauth ?? {}) as Record<string, unknown>
           shared[id] = tokenToEntry(token)
           data.oauth = shared
+          loadedSharedId = id
 
           // Point this profile at the shared section.
           profile.oauth = id
@@ -837,18 +859,20 @@ export function makeProfileTokenStore(profileName: string | undefined, oauthId?:
           data.profiles = profiles
           writeProfilesFile(stringifyTOML(data))
         })
-      } catch {
-        throw new InterfaceError(
-          "Could not save the refreshed OAuth credentials. Check access to ~/.clickzetta/profiles.toml before signing in again.",
-          { code: "OAUTH_PERSIST_FAILED" },
-        )
+      } catch (err) {
+        if (err instanceof InterfaceError) throw err
+        throw oauthPersistFailedError()
       }
     },
 
     withLock<T>(fn: () => Promise<T>): Promise<T> {
       const file = profilesFile()
       const lockKey = resolveRefreshLockKey(file, profileName, oauthId)
-      return withRefreshLock(`${file}.oauth-${lockKey}.lock`, fn)
+      return withRefreshLock(`${file}.oauth-${lockKey}.lock`, fn, {
+        onUnwritable: () => {
+          throw oauthPersistFailedError()
+        },
+      })
     },
 
     clear(): void {
@@ -856,6 +880,20 @@ export function makeProfileTokenStore(profileName: string | undefined, oauthId?:
       // a single profile's refresh failure; the error surface prompts re-login.
     },
   }
+}
+
+function oauthPersistFailedError(): InterfaceError {
+  return new InterfaceError(
+    "Could not save the refreshed OAuth credentials. Check access to ~/.clickzetta/profiles.toml before signing in again.",
+    { code: "OAUTH_PERSIST_FAILED" },
+  )
+}
+
+function sessionLoggedOutError(): InterfaceError {
+  return new InterfaceError(
+    "OAuth session expired and could not be refreshed. Run `cz-cli auth login <name>` to sign in again.",
+    { code: "SESSION_EXPIRED" },
+  )
 }
 
 function resolveRefreshLockKey(

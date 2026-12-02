@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { connectionTokenSource, DEFAULT_CONNECTION, forceRefreshToken, getToken, request, type AuthToken } from "@clickzetta/sdk"
 import { parse } from "smol-toml"
+import { withRefreshLock } from "../src/connection/file-lock.js"
+import { migrateProfilesLlmToJson } from "../src/llm/native-config.js"
+import { provisionProfileFromCredential } from "../src/connection/provision.js"
 import {
   loadProfiles,
   makeProfileTokenStore,
@@ -254,7 +257,7 @@ test("a rejected OAuth token without a refresh token requests login without an e
 }, 10000)
 
 test.skipIf(process.platform === "win32")(
-  "refresh success is not reported when the successor cannot be saved",
+  "refresh with an unwritable profile directory fails before consuming the single-use refresh token",
   async () => {
     seed()
     const a = await worker()
@@ -262,10 +265,12 @@ test.skipIf(process.platform === "win32")(
     try {
       await expect(a()).rejects.toThrow("Could not save the refreshed OAuth credentials")
       expect(makeProfileTokenStore("first").load()?.refreshToken).toBe("refresh-0")
-      expect(sent).toEqual(["refresh-0"])
+      expect(sent).toEqual([])
     } finally {
       chmodSync(join(home, ".clickzetta"), 0o700)
     }
+    expect((await a()).refreshToken).toBe("refresh-1")
+    expect(sent).toEqual(["refresh-0"])
   },
   10000,
 )
@@ -283,7 +288,7 @@ test("a refresh save does not replace an unreadable profile document with an emp
 }, 10000)
 
 test.skipIf(process.platform === "win32")(
-  "a 401 recovery stops retries when the refreshed credentials cannot be saved",
+  "a 401 recovery stops before consuming the refresh token when the profile directory is unwritable",
   async () => {
     seed({ obtainedAt: Date.now(), expireTimeMs: 3600_000 })
     handler = (incoming) =>
@@ -308,7 +313,7 @@ test.skipIf(process.platform === "win32")(
           "/business",
         ),
       ).rejects.toMatchObject({ code: "OAUTH_PERSIST_FAILED" })
-      expect(sent).toEqual(["", "refresh-0"])
+      expect(sent).toEqual([""])
       expect(makeProfileTokenStore("first").load()?.refreshToken).toBe("refresh-0")
     } finally {
       chmodSync(join(home, ".clickzetta"), 0o700)
@@ -362,8 +367,12 @@ test("simultaneous processes serialize refresh via lock and send a single rotati
   if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600)
 }, 15000)
 
-test("concurrent profile mutations during an in-flight OAuth refresh preserve both updates", async () => {
+test("concurrent profile, setup, and migration mutations during an in-flight OAuth refresh preserve all updates", async () => {
   seed()
+  mutateProfilesFile((data) => {
+    data.llm = { legacy_entry: { provider: "openai", api_key: "sk-test", model: "gpt-4o" } }
+    return data
+  })
   const refreshEntered = Promise.withResolvers<void>()
   const releaseRefresh = Promise.withResolvers<void>()
   handler = async () => {
@@ -379,30 +388,128 @@ test("concurrent profile mutations during an in-flight OAuth refresh preserve bo
   expect((await execute("profile use second")).exitCode).toBe(0)
   expect((await execute("profile update second schema analytics")).exitCode).toBe(0)
   expect((await execute("workspace use analytics_ws --profile second")).exitCode).toBe(0)
+  provisionProfileFromCredential("cred_prof", { instanceName: "inst_c", accessToken: "pat_c" })
+  expect(migrateProfilesLlmToJson()).toEqual(["legacy_entry"])
 
   releaseRefresh.resolve()
   expect((await pendingRefresh).refreshToken).toBe("refresh-1")
 
   const file = join(home, ".clickzetta/profiles.toml")
   const doc = parse(readFileSync(file, "utf8")) as Record<string, unknown>
-  expect(doc.default_profile).toBe("second")
-  expect((doc.profiles as Record<string, Record<string, unknown>>).second.schema).toBe("analytics")
-  expect((doc.profiles as Record<string, Record<string, unknown>>).second.workspace).toBe("analytics_ws")
+  expect(doc.default_profile).toBe("cred_prof")
+  expect(doc.llm).toBeUndefined()
+  const profiles = doc.profiles as Record<string, Record<string, unknown>>
+  expect(profiles.second.schema).toBe("analytics")
+  expect(profiles.second.workspace).toBe("analytics_ws")
+  expect(profiles.cred_prof.instance).toBe("inst_c")
   expect((doc.oauth as Record<string, Record<string, unknown>>).session.refresh_token).toBe("refresh-1")
-  expect(readdirSync(join(home, ".clickzetta"))).toEqual(["profiles.toml"])
+  expect(readdirSync(join(home, ".clickzetta")).sort()).toEqual(["llm.json", "profiles.toml"])
 }, 10000)
 
-test("stale lockfiles from a terminated process are evicted and cleaned up", async () => {
+test("multiple simultaneous reclaimers recover dead lock directories without duplicate refreshes or lost updates", async () => {
   seed()
   const exited = Bun.spawn([process.execPath, "-e", "process.exit(0)"])
   await exited.exited
-  const deadRecord = JSON.stringify({ pid: exited.pid, token: "dead-token", createdAt: Date.now() - 500 })
-  writeFileSync(join(home, ".clickzetta/profiles.toml.lock"), deadRecord)
-  writeFileSync(join(home, ".clickzetta/profiles.toml.oauth-session.lock"), deadRecord)
+  const past = new Date(Date.now() - 1_000)
+  for (const name of ["profiles.toml.lock", "profiles.toml.oauth-session.lock"]) {
+    const dir = join(home, ".clickzetta", name)
+    mkdirSync(dir, { recursive: true })
+    const lease = join(dir, "dead-token.lease")
+    writeFileSync(lease, JSON.stringify({ pid: exited.pid, token: "dead-token" }))
+    utimesSync(lease, past, past)
+  }
 
-  const a = await worker("first")
-  expect((await a()).token).toBe("access-1")
+  const consumed = new Set<string>()
+  let familyRevoked = false
+  handler = async (incoming) => {
+    const rt = new URLSearchParams(await incoming.text()).get("refresh_token") ?? ""
+    if (familyRevoked || consumed.has(rt)) {
+      familyRevoked = true
+      return Response.json({ error: "invalid_grant" }, { status: 400 })
+    }
+    consumed.add(rt)
+    await Bun.sleep(40)
+    return Response.json({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 })
+  }
+
+  const workers = await Promise.all([
+    worker("first"),
+    worker("second"),
+    worker("first"),
+    worker("second"),
+    worker("first"),
+    worker("second"),
+    worker("first"),
+    worker("second"),
+  ])
+  const results = await Promise.all(workers.map((w) => w()))
+  expect(familyRevoked).toBe(false)
+  expect(sent).toEqual(["refresh-0"])
+  expect(results.every((t) => t.token === "access-1" && t.refreshToken === "refresh-1")).toBe(true)
   expect(readdirSync(join(home, ".clickzetta"))).toEqual(["profiles.toml"])
+}, 15000)
+
+test("a live slow owner renews its lock lease and is never evicted past staleMs", async () => {
+  const lockDir = join(home, ".clickzetta", "slow-owner.lock")
+  const events: string[] = []
+  const entered = Promise.withResolvers<void>()
+
+  const holder = withRefreshLock(
+    lockDir,
+    async () => {
+      events.push("holder-enter")
+      entered.resolve()
+      // Hold 3.5x longer than staleMs (120ms); heartbeat (25ms) keeps lease alive.
+      await Bun.sleep(420)
+      events.push("holder-exit")
+      return "first"
+    },
+    { staleMs: 120, heartbeatMs: 25, timeoutMs: 5_000 },
+  )
+
+  await entered.promise
+  // Spawn a separate process contending on the same lockDir with the same short staleMs.
+  const contenderScript = `
+    import { withRefreshLock } from ${JSON.stringify(join(import.meta.dir, "../src/connection/file-lock.ts"))};
+    await withRefreshLock(${JSON.stringify(lockDir)}, async () => {
+      process.stdout.write("contender-enter");
+    }, { staleMs: 120, heartbeatMs: 25, timeoutMs: 5000 });
+  `
+  const child = Bun.spawn([process.execPath, "-e", contenderScript], { stdout: "pipe", stderr: "inherit" })
+  children.push(child)
+  const [, childOut, childExit] = await Promise.all([
+    holder,
+    new Response(child.stdout).text(),
+    child.exited,
+  ])
+  expect(childExit).toBe(0)
+  expect(childOut).toBe("contender-enter")
+  expect(events).toEqual(["holder-enter", "holder-exit"])
+  expect(readdirSync(join(home, ".clickzetta"))).toEqual(["profiles.toml"])
+}, 10000)
+
+test("auth logout --keep-profiles during an in-flight refresh does not recreate the deleted session", async () => {
+  seed()
+  const refreshEntered = Promise.withResolvers<void>()
+  const releaseRefresh = Promise.withResolvers<void>()
+  handler = async () => {
+    refreshEntered.resolve()
+    await releaseRefresh.promise
+    return Response.json({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 })
+  }
+  const a = await worker("first")
+  const pending = a()
+  await refreshEntered.promise
+
+  const { execute } = await import("../src/execute.js")
+  expect((await execute("auth logout session --keep-profiles")).exitCode).toBe(0)
+  releaseRefresh.resolve()
+
+  await expect(pending).rejects.toThrow("OAuth session expired")
+  const doc = parse(readFileSync(join(home, ".clickzetta/profiles.toml"), "utf8")) as Record<string, unknown>
+  expect(doc.oauth ?? {}).not.toHaveProperty("session")
+  expect(makeProfileTokenStore("first").load()).toBeUndefined()
+  await expect(a()).rejects.toThrow("OAuth session expired")
 }, 10000)
 
 test("a 401 for the old access token adopts the peer's valid replacement", async () => {
