@@ -5,6 +5,7 @@ import { join, dirname } from "node:path"
 import { parse as parseTOML, stringify as stringifyTOML } from "smol-toml"
 import { DEFAULT_CONNECTION, InterfaceError, type ConnectionConfig, type TokenStore, type AuthToken } from "@clickzetta/sdk"
 import { inferAnalyticsAgentEndpoint } from "./analytics-agent-endpoint.js"
+import { withFileLockSync, withRefreshLock } from "./file-lock.js"
 
 function profilesFile() {
   return join(process.env.CLICKZETTA_TEST_HOME || homedir(), ".clickzetta", "profiles.toml")
@@ -64,12 +65,15 @@ function peekProfilesFile(): Record<string, unknown> {
   }
 }
 
-/** Read the current document and publish a complete profile update. */
+/** Read the current document and publish a complete profile update under the file lock. */
 export function mutateProfilesFile(
   mutate: (data: Record<string, unknown>) => Record<string, unknown> | undefined,
 ): void {
-  const next = mutate(peekProfilesFile())
-  if (next) writeProfilesFile(stringifyTOML(next))
+  const file = profilesFile()
+  withFileLockSync(`${file}.lock`, () => {
+    const next = mutate(peekProfilesFile())
+    if (next) writeProfilesFile(stringifyTOML(next))
+  })
 }
 
 export type ProfileEntry = Record<string, unknown>
@@ -419,6 +423,9 @@ function inferAgentEndpoint(profile: Record<string, unknown>): string | undefine
 export function setAuthTypeIfAbsent(profileName: string | undefined, authType: AuthType): void {
   if (!profileName) return
   try {
+    const existing = readProfileEntry(profileName)
+    if (!existing) return
+    if (typeof existing.auth_type === "string" && existing.auth_type.trim().length > 0) return
     mutateProfilesFile((data) => {
       const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
       const profile = profiles[profileName]
@@ -454,6 +461,8 @@ export function getTelemetry(): boolean | undefined {
  */
 export function patchProfileUserId(profileName: string | undefined, userId: number): void {
   try {
+    const existing = readProfileEntry(profileName)
+    if (!existing || existing["user_id"] != null) return
     mutateProfilesFile((data) => {
       const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
       const name = resolveProfileName(data, profileName)
@@ -484,6 +493,8 @@ export function patchProfileUserId(profileName: string | undefined, userId: numb
 export function patchProfileInstanceId(profileName: string | undefined, instanceId: number): void {
   if (!Number.isFinite(instanceId) || instanceId <= 0) return
   try {
+    const existing = readProfileEntry(profileName)
+    if (!existing || existing["instance_id"] != null) return
     mutateProfilesFile((data) => {
       const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
       const name = resolveProfileName(data, profileName)
@@ -747,6 +758,7 @@ function profileOAuthPointer(profile: Record<string, unknown> | undefined): stri
  * Token values are never logged.
  */
 export function makeProfileTokenStore(profileName: string | undefined, oauthId?: string): TokenStore {
+  let loadedSharedId: string | undefined
   return {
     load(): AuthToken | undefined {
       try {
@@ -762,7 +774,11 @@ export function makeProfileTokenStore(profileName: string | undefined, oauthId?:
           const shared = (data.oauth ?? {}) as Record<string, unknown>
           const entry = shared[id] as Record<string, unknown> | undefined
           const parsed = parseOAuthEntry(entry)
-          if (parsed) return parsed
+          if (parsed) {
+            loadedSharedId = id
+            return parsed
+          }
+          loadedSharedId = undefined
         }
 
         // Legacy fallback: inline [profiles.<name>.oauth.<key>] object.
@@ -782,59 +798,120 @@ export function makeProfileTokenStore(profileName: string | undefined, oauthId?:
 
     save(token: AuthToken): void {
       try {
-        const data = parseTOML(readFileSync(profilesFile(), "utf-8")) as Record<string, unknown>
-        const name = resolveProfileName(data, profileName)
-        if (!name) return
+        const file = profilesFile()
+        withFileLockSync(`${file}.lock`, () => {
+          const data = parseTOML(readFileSync(file, "utf-8")) as Record<string, unknown>
+          const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
+          const shared = (data.oauth ?? {}) as Record<string, unknown>
+          const name = resolveProfileName(data, profileName)
 
-        const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
-        const profile = profiles[name] ?? {}
+          // When refreshing a previously loaded shared session (`!oauthId`), refuse
+          // to resurrect `[oauth.<id>]` if a concurrent `auth logout` (including
+          // `--keep-profiles`) or `profile delete` removed the session while the
+          // token exchange was in flight.
+          if (!oauthId && loadedSharedId !== undefined) {
+            const currentProfile = name ? profiles[name] : undefined
+            if (
+              !currentProfile ||
+              profileOAuthPointer(currentProfile) !== loadedSharedId ||
+              parseOAuthEntry(shared[loadedSharedId] as Record<string, unknown> | undefined) === undefined
+            ) {
+              loadedSharedId = undefined
+              throw sessionLoggedOutError()
+            }
+          }
+          if (!name) return
 
-        // Resolve the shared id: explicit (provisioning) > the profile's existing
-        // pointer. NEVER freshly generated.
-        //
-        // Minting an id here is what produced drifts of orphan `[oauth.cz<random>]`
-        // sections. Only `cz-cli login` establishes an OAuth identity, and it always
-        // passes an explicit, stable id (the session name). Unless this is an
-        // existing legacy inline identity, a save with neither an explicit id
-        // nor an existing pointer is another credential's over-attached store.
-        // A random id gives it a section nothing owns: the next run
-        // reads no pointer, mints another, and the file grows without bound.
-        // Dropping the write keeps such a token in memory only, which is where a
-        // non-OAuth credential's token belongs.
-        const id = oauthId ?? profileOAuthPointer(profile)
-        if (!id) {
-          // Startup migration is best-effort. Until it succeeds, persist back
-          // to the same legacy entry that load() selects, without minting an ID.
-          const inline = profile.oauth
-          if (!inline || typeof inline !== "object" || Array.isArray(inline)) return
-          const entry = Object.entries(inline).find(([, value]) => parseOAuthEntry(value as Record<string, unknown>))
-          if (!entry) return
-          profile.oauth = { ...inline, [entry[0]]: tokenToEntry(token) }
+          const profile = profiles[name] ?? {}
+
+          // Resolve the shared id: explicit (provisioning) > the profile's existing
+          // pointer. NEVER freshly generated.
+          //
+          // Minting an id here is what produced drifts of orphan `[oauth.cz<random>]`
+          // sections. Only `cz-cli login` establishes an OAuth identity, and it always
+          // passes an explicit, stable id (the session name). Unless this is an
+          // existing legacy inline identity, a save with neither an explicit id
+          // nor an existing pointer is another credential's over-attached store.
+          // A random id gives it a section nothing owns: the next run
+          // reads no pointer, mints another, and the file grows without bound.
+          // Dropping the write keeps such a token in memory only, which is where a
+          // non-OAuth credential's token belongs.
+          const id = oauthId ?? profileOAuthPointer(profile)
+          if (!id) {
+            // Startup migration is best-effort. Until it succeeds, persist back
+            // to the same legacy entry that load() selects, without minting an ID.
+            const inline = profile.oauth
+            if (!inline || typeof inline !== "object" || Array.isArray(inline)) return
+            const entry = Object.entries(inline).find(([, value]) => parseOAuthEntry(value as Record<string, unknown>))
+            if (!entry) return
+            profile.oauth = { ...inline, [entry[0]]: tokenToEntry(token) }
+            writeProfilesFile(stringifyTOML(data))
+            return
+          }
+
+          shared[id] = tokenToEntry(token)
+          data.oauth = shared
+          loadedSharedId = id
+
+          // Point this profile at the shared section.
+          profile.oauth = id
+          profiles[name] = profile
+          data.profiles = profiles
           writeProfilesFile(stringifyTOML(data))
-          return
-        }
-
-        const shared = (data.oauth ?? {}) as Record<string, unknown>
-        shared[id] = tokenToEntry(token)
-        data.oauth = shared
-
-        // Point this profile at the shared section.
-        profile.oauth = id
-        profiles[name] = profile
-        data.profiles = profiles
-        writeProfilesFile(stringifyTOML(data))
-      } catch {
-        throw new InterfaceError(
-          "Could not save the refreshed OAuth credentials. Check access to ~/.clickzetta/profiles.toml before signing in again.",
-          { code: "OAUTH_PERSIST_FAILED" },
-        )
+        })
+      } catch (err) {
+        if (err instanceof InterfaceError) throw err
+        throw oauthPersistFailedError()
       }
+    },
+
+    withLock<T>(fn: () => Promise<T>): Promise<T> {
+      const file = profilesFile()
+      const lockKey = resolveRefreshLockKey(file, profileName, oauthId)
+      return withRefreshLock(`${file}.oauth-${lockKey}.lock`, fn, {
+        onUnwritable: () => {
+          throw oauthPersistFailedError()
+        },
+      })
     },
 
     clear(): void {
       // Intentional no-op — see the docblock. A shared token is never deleted on
       // a single profile's refresh failure; the error surface prompts re-login.
     },
+  }
+}
+
+function oauthPersistFailedError(): InterfaceError {
+  return new InterfaceError(
+    "Could not save the refreshed OAuth credentials. Check access to ~/.clickzetta/profiles.toml before signing in again.",
+    { code: "OAUTH_PERSIST_FAILED" },
+  )
+}
+
+function sessionLoggedOutError(): InterfaceError {
+  return new InterfaceError(
+    "OAuth session expired and could not be refreshed. Run `cz-cli auth login <name>` to sign in again.",
+    { code: "SESSION_EXPIRED" },
+  )
+}
+
+function resolveRefreshLockKey(
+  file: string,
+  profileName: string | undefined,
+  oauthId: string | undefined,
+): string {
+  if (oauthId) return sanitizeOAuthId(oauthId)
+  try {
+    const data = parseTOML(readFileSync(file, "utf-8")) as Record<string, unknown>
+    const name = resolveProfileName(data, profileName)
+    if (!name) return sanitizeOAuthId(profileName ?? "default")
+    const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
+    const pointer = profileOAuthPointer(profiles[name])
+    if (pointer) return sanitizeOAuthId(pointer)
+    return `inline-${sanitizeOAuthId(name)}`
+  } catch {
+    return sanitizeOAuthId(profileName ?? "default")
   }
 }
 
@@ -937,6 +1014,12 @@ export function saveSharedOAuthToken(id: string, token: AuthToken): void {
  */
 export function migrateInlineOAuthTokens(): void {
   try {
+    const initial = peekProfilesFile()
+    const initialProfiles = (initial.profiles ?? {}) as Record<string, Record<string, unknown>>
+    const hasInline = Object.values(initialProfiles).some(
+      (p) => typeof p?.oauth === "object" && p.oauth !== null && !Array.isArray(p.oauth),
+    )
+    if (!hasInline) return
     mutateProfilesFile((data) => {
       const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
       const shared = (data.oauth ?? {}) as Record<string, unknown>
@@ -993,6 +1076,16 @@ export function migrateInlineOAuthTokens(): void {
  */
 export function pruneOrphanOAuthSections(): void {
   try {
+    const initial = peekProfilesFile()
+    const initialShared = initial.oauth
+    if (!initialShared || typeof initialShared !== "object" || Array.isArray(initialShared)) return
+    const initialProfiles = (initial.profiles ?? {}) as Record<string, Record<string, unknown>>
+    const initialReferenced = new Set<string>()
+    for (const profile of Object.values(initialProfiles)) {
+      const id = profileOAuthPointer(profile)
+      if (id) initialReferenced.add(id)
+    }
+    if (Object.keys(initialShared as Record<string, unknown>).every((id) => initialReferenced.has(id))) return
     mutateProfilesFile((data) => {
       const shared = data.oauth
       if (!shared || typeof shared !== "object" || Array.isArray(shared)) return undefined
@@ -1015,7 +1108,7 @@ export function pruneOrphanOAuthSections(): void {
 
       // Drop an emptied table rather than leaving a bare `[oauth]` header behind.
       if (Object.keys(sections).length === 0) delete data.oauth
-      else data.oauth = sections
+      if (Object.keys(sections).length > 0) data.oauth = sections
       return data
     })
   } catch {
