@@ -1,25 +1,28 @@
-# 登录与认证
+# Login and Authentication
 
-`auth` 管理登录会话，`profile` 管理实例、工作区和服务等连接上下文。
+`auth` manages login sessions; `profile` manages connection contexts such as instance, workspace, and service.
 
-## 当前行为
+## Current Behavior
 
-- `cz-cli login` 默认使用浏览器 OAuth；`cz-cli auth login <name>` 创建或刷新具名会话。显式凭据及密码登录复用配置流程，PAT 作为连接凭据使用。
-- 浏览器流程使用 PKCE S256 和一次性 state，监听本机动态端口。OAuth client 为 `official-cli`，scope 为 `profile offline_access`，身份从 userinfo 获取。
-- SDK 的 OAuth token 与 userinfo 请求位于 `/clickzetta-hornhub/oauth2/`。普通 PAT、密码登录默认不附加 `oauthLoginParam`；SDK 只有显式开启 OAuth 升级时才附加。
-- `profiles.toml` 的 `[oauth.<name>]` 保存共享令牌，多个 profile 通过 `oauth = "<name>"` 引用。连接实例属于 profile，不属于共享令牌。
-- 过期令牌优先使用 refresh token 续期，轮换后保存新令牌；刷新目标使用令牌的 issuer，不能随连接的区域 service 切换。
+- `cz-cli login` uses browser OAuth by default; `cz-cli auth login <name>` creates or refreshes a named session. Explicit credentials and password logins reuse the configuration flow, while PATs act directly as connection credentials.
+- The browser flow uses PKCE S256 and a single-use `state`, listening on a dynamic loopback port. The OAuth client is `official-cli` with scope `profile offline_access`, and identity metadata is fetched from userinfo.
+- SDK OAuth token and userinfo requests target `/clickzetta-hornhub/oauth2/`. Plain PAT and password logins do not attach `oauthLoginParam` by default; the SDK only attaches it when OAuth upgrade is explicitly requested.
+- `[oauth.<name>]` in `profiles.toml` stores the shared session credential, and multiple profiles reference it via `oauth = "<name>"`. Connection instances belong to individual profiles rather than the shared token section.
+- Expired or 401-rejected tokens prefer refresh-token rotation and persist the rotated successor; refresh requests always target the token's recorded `issuer` rather than switching to the profile's regional `service`.
+- Cross-process OAuth refreshes serialize through `TokenStore.withLock` (`profiles.toml.oauth-<id>.lock`) and reload the latest persisted token inside the lock before calling `/oauth2/token`, avoiding duplicate submissions of single-use refresh tokens. If an unlocked external caller just consumed the previous refresh token and triggered `invalid_grant`, acquisition performs a short bounded re-read and adopts a valid peer successor before reporting `SESSION_EXPIRED`.
+- `auth status` and `auth list` distinguish short-lived `access_token` expiry from OAuth session expiry: whenever a session still holds a non-empty `refresh_token`, `expired` is `false` because the SDK renews the token on the next command. `auth status` additionally surfaces `access_token_expired` and `renewable`, and reports `logged_in: false` when `auth logout <name> --keep-profiles` has removed `[oauth.<name>]`.
 
-## 维护约束
+## Maintenance Invariants
 
-- OAuth token store 只绑定 OAuth 身份，不能给普通 PAT、密码登录额外创建 OAuth 会话；缓存按凭据身份隔离。
-- 单个 profile 刷新失败不能删除共享会话。当前共享 token store 的 `clear()` 不删除持久令牌；显式 logout 与 profile 删除分别处理其生命周期。
-- 纯 OAuth 会话的失效 refresh token 应提示重新登录；暂时的网络或服务故障保留原错误。有 PAT、密码时才存在重新登录的凭据路径。
-- 授权码、PKCE verifier 和访问、刷新令牌不得出现在日志或错误正文中。
+- Attach the OAuth token store only to OAuth identities; never synthesize OAuth sections for plain PAT or password logins, and isolate in-memory caches by credential identity.
+- Route every `profiles.toml` write (OAuth refresh persistence, `auth logout`, `profile` create/update/delete/use, `workspace use`, `setup` profile saves, and legacy migrations) through the cross-process locked atomic read-modify-write seam (`mutateProfilesFile` / `makeProfileTokenStore.save` under `profiles.toml.lock`). Never overwrite `profiles.toml` from an unlocked snapshot, and ensure lockfiles are removed on release.
+- A refresh failure on a single profile must not delete a shared session. The shared token store's `clear()` is intentionally a no-op; explicit `auth logout` and last-reference `profile delete` govern token removal.
+- Dead refresh tokens on pure OAuth sessions must prompt re-login (`SESSION_EXPIRED`), while transient network or 5xx errors preserve the original error. Only configs carrying a PAT or username/password may fall back to a fresh credential login.
+- Authorization codes, PKCE verifiers, access tokens, and refresh tokens must never appear in logs or error messages.
 
-## 实现与验证入口
+## Implementation and Verification Entrypoints
 
-- [CLI 登录](../../packages/cz-cli/src/commands/login.ts)、[浏览器 OAuth](../../packages/cz-cli/src/commands/login-browser.ts)、[会话命令](../../packages/cz-cli/src/commands/auth.ts)。
-- [共享存储](../../packages/cz-cli/src/connection/profile-store.ts)、[连接凭据选择](../../packages/cz-cli/src/connection/config.ts)、[SDK 刷新](../../packages/clickzetta-sdk/src/auth/token.ts)。
-- [OAuth 常量](../../packages/clickzetta-sdk/src/auth/oauth-constants.ts)、[PKCE 参数测试](../../packages/clickzetta-sdk/test/oauth-login-param.test.ts)、[登录兼容测试](../../packages/clickzetta-sdk/test/login-oauth.test.ts)。
-- [共享会话回归](../../packages/cz-cli/test/oauth-section-hygiene.test.ts)、[刷新回归](../../packages/clickzetta-sdk/test/token-refresh.test.ts)、[跨身份隔离](../../packages/clickzetta-sdk/test/token-isolation.test.ts)。
+- [CLI login](../../packages/cz-cli/src/commands/login.ts), [browser OAuth](../../packages/cz-cli/src/commands/login-browser.ts), [session commands](../../packages/cz-cli/src/commands/auth.ts).
+- [Shared profile store](../../packages/cz-cli/src/connection/profile-store.ts), [cross-process file lock](../../packages/cz-cli/src/connection/file-lock.ts), [credential selection](../../packages/cz-cli/src/connection/config.ts), [SDK token refresh](../../packages/clickzetta-sdk/src/auth/token.ts).
+- [OAuth constants](../../packages/clickzetta-sdk/src/auth/oauth-constants.ts), [PKCE parameter tests](../../packages/clickzetta-sdk/test/oauth-login-param.test.ts), [login opt-in tests](../../packages/clickzetta-sdk/test/login-oauth.test.ts).
+- [Multi-process refresh & lock tests](../../packages/cz-cli/test/oauth-file-refresh.test.ts), [auth status/override tests](../../packages/cz-cli/test/auth-profile-override.test.ts), [auth list format tests](../../packages/cz-cli/test/auth-list-format.test.ts), [shared session hygiene](../../packages/cz-cli/test/oauth-section-hygiene.test.ts), [SDK refresh tests](../../packages/clickzetta-sdk/test/token-refresh.test.ts), [token isolation tests](../../packages/clickzetta-sdk/test/token-isolation.test.ts).

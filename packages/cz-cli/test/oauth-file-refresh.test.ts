@@ -62,10 +62,12 @@ function seed(overrides: Partial<AuthToken> = {}) {
 }
 
 type Reply = { ready?: boolean; token?: AuthToken; error?: string }
-async function worker(profile = "first") {
+async function worker(profile = "first", unlocked = false) {
   const ready = Promise.withResolvers<void>()
   const replies: ((reply: Reply) => void)[] = []
-  const child = Bun.spawn([process.execPath, join(import.meta.dir, "fixtures/oauth-file-worker.ts"), profile], {
+  const args = [process.execPath, join(import.meta.dir, "fixtures/oauth-file-worker.ts"), profile]
+  if (unlocked) args.push("unlocked")
+  const child = Bun.spawn(args, {
     env: { ...process.env, CLICKZETTA_TEST_HOME: home },
     stdout: "ignore",
     stderr: "inherit",
@@ -122,7 +124,7 @@ test("refresh uses the latest stored RT even while the cached access token is va
   expect(sent).toEqual(["refresh-peer"])
 }, 10000)
 
-test("a rejected overlapping refresh adopts the successor saved by its peer", async () => {
+test("an unlocked peer's rejected overlapping refresh adopts the successor saved by its peer", async () => {
   seed()
   const firstArrived = Promise.withResolvers<void>()
   const failureArrived = Promise.withResolvers<void>()
@@ -139,8 +141,8 @@ test("a rejected overlapping refresh adopts the successor saved by its peer", as
     await releaseFailure.promise
     return Response.json({ error: "invalid_grant" }, { status: 400 })
   }
-  const a = await worker()
-  const b = await worker("second")
+  const a = await worker("first", true)
+  const b = await worker("second", true)
   const winner = a()
   await firstArrived.promise
   const loser = b()
@@ -153,6 +155,26 @@ test("a rejected overlapping refresh adopts the successor saved by its peer", as
   expect(statSync(join(home, ".clickzetta/profiles.toml")).ino).toBe(published)
   expect((await b()).token).toBe("access-1")
   expect(sent).toEqual(["refresh-0", "refresh-0"])
+}, 10000)
+
+test("a slightly delayed peer write after invalid_grant still recovers within the reread window", async () => {
+  seed()
+  handler = () => {
+    setTimeout(() => {
+      makeProfileTokenStore("first").save({
+        token: "access-delayed",
+        refreshToken: "refresh-delayed",
+        userId: 7,
+        obtainedAt: Date.now(),
+        expireTimeMs: 3600_000,
+        issuer: `127.0.0.1:${server.port}`,
+      })
+    }, 80)
+    return Response.json({ error: "invalid_grant" }, { status: 400 })
+  }
+  const b = await worker("second", true)
+  expect((await b()).token).toBe("access-delayed")
+  expect(sent).toEqual(["refresh-0"])
 }, 10000)
 
 test("a rejected refresh with no usable peer replacement reports login once", async () => {
@@ -295,27 +317,92 @@ test.skipIf(process.platform === "win32")(
   10000,
 )
 
-test("simultaneous processes refresh without a lock and persist the server's common successor", async () => {
+test("simultaneous processes serialize refresh via lock and send a single rotation request", async () => {
   seed()
-  const release = Promise.withResolvers<void>()
-  handler = async () => {
-    if (sent.length === 2) release.resolve()
-    await release.promise
-    return Response.json({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 })
+  const consumed = new Set<string>()
+  let familyRevoked = false
+  let step = 0
+  handler = async (incoming) => {
+    const rt = new URLSearchParams(await incoming.text()).get("refresh_token") ?? ""
+    if (familyRevoked || consumed.has(rt)) {
+      familyRevoked = true
+      return Response.json({ error: "invalid_grant" }, { status: 400 })
+    }
+    consumed.add(rt)
+    await Bun.sleep(40)
+    step += 1
+    return Response.json({ access_token: `access-${step}`, refresh_token: `refresh-${step}`, expires_in: 3600 })
   }
   const before = parse(readFileSync(join(home, ".clickzetta/profiles.toml"), "utf8"))
-  const a = await worker()
-  const b = await worker("second")
-  const results = await Promise.all([a(), b()])
-  expect(sent).toEqual(["refresh-0", "refresh-0"])
-  expect(results.map((token) => token.refreshToken)).toEqual(["refresh-1", "refresh-1"])
+  const workers = await Promise.all([
+    worker("first"),
+    worker("second"),
+    worker("first"),
+    worker("second"),
+    worker("first"),
+    worker("second"),
+  ])
+  const results = await Promise.all(workers.map((w) => w()))
+  expect(familyRevoked).toBe(false)
+  expect(sent).toEqual(["refresh-0"])
+  expect(results.every((token) => token.token === "access-1" && token.refreshToken === "refresh-1")).toBe(true)
   expect(makeProfileTokenStore("first").load()?.refreshToken).toBe("refresh-1")
+
+  // Simultaneous 401 forced refreshes across processes also coalesce to one rotation.
+  const forced = await Promise.all(workers.map((w) => w({ force: true, rejected: "access-1" })))
+  expect(familyRevoked).toBe(false)
+  expect(sent).toEqual(["refresh-0", "refresh-1"])
+  expect(forced.every((token) => token.token === "access-2" && token.refreshToken === "refresh-2")).toBe(true)
+
   const file = join(home, ".clickzetta/profiles.toml")
   const after = parse(readFileSync(file, "utf8"))
   expect(after.profiles).toEqual(before.profiles)
-  expect(after.oauth).toMatchObject({ session: { access_token: "access-1", refresh_token: "refresh-1" } })
+  expect(after.oauth).toMatchObject({ session: { access_token: "access-2", refresh_token: "refresh-2" } })
   expect(readdirSync(join(home, ".clickzetta"))).toEqual(["profiles.toml"])
   if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600)
+}, 15000)
+
+test("concurrent profile mutations during an in-flight OAuth refresh preserve both updates", async () => {
+  seed()
+  const refreshEntered = Promise.withResolvers<void>()
+  const releaseRefresh = Promise.withResolvers<void>()
+  handler = async () => {
+    refreshEntered.resolve()
+    await releaseRefresh.promise
+    return Response.json({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 })
+  }
+  const a = await worker("first")
+  const pendingRefresh = a()
+  await refreshEntered.promise
+
+  const { execute } = await import("../src/execute.js")
+  expect((await execute("profile use second")).exitCode).toBe(0)
+  expect((await execute("profile update second schema analytics")).exitCode).toBe(0)
+  expect((await execute("workspace use analytics_ws --profile second")).exitCode).toBe(0)
+
+  releaseRefresh.resolve()
+  expect((await pendingRefresh).refreshToken).toBe("refresh-1")
+
+  const file = join(home, ".clickzetta/profiles.toml")
+  const doc = parse(readFileSync(file, "utf8")) as Record<string, unknown>
+  expect(doc.default_profile).toBe("second")
+  expect((doc.profiles as Record<string, Record<string, unknown>>).second.schema).toBe("analytics")
+  expect((doc.profiles as Record<string, Record<string, unknown>>).second.workspace).toBe("analytics_ws")
+  expect((doc.oauth as Record<string, Record<string, unknown>>).session.refresh_token).toBe("refresh-1")
+  expect(readdirSync(join(home, ".clickzetta"))).toEqual(["profiles.toml"])
+}, 10000)
+
+test("stale lockfiles from a terminated process are evicted and cleaned up", async () => {
+  seed()
+  const exited = Bun.spawn([process.execPath, "-e", "process.exit(0)"])
+  await exited.exited
+  const deadRecord = JSON.stringify({ pid: exited.pid, token: "dead-token", createdAt: Date.now() - 500 })
+  writeFileSync(join(home, ".clickzetta/profiles.toml.lock"), deadRecord)
+  writeFileSync(join(home, ".clickzetta/profiles.toml.oauth-session.lock"), deadRecord)
+
+  const a = await worker("first")
+  expect((await a()).token).toBe("access-1")
+  expect(readdirSync(join(home, ".clickzetta"))).toEqual(["profiles.toml"])
 }, 10000)
 
 test("a 401 for the old access token adopts the peer's valid replacement", async () => {
