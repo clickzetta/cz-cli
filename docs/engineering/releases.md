@@ -14,6 +14,8 @@ GitHub marks the release as a prerelease. Nightly publishes to its own channel a
 
 Stable releases use `vX.Y.Z` and follow the authorized manual release process. The workflow builds for multiple platforms, publishes to COS and npm, updates the default installation channel, and creates a GitHub Release.
 
+After GitHub marks the Stable release as latest, the Feishu announcement reports COS and npm availability separately. A channel is available only if its publish job returns `success`. The notice includes the official installer command when COS succeeds. It includes release notes when both channels succeed, since commit subjects in the notes can also contain distribution guidance. The GitHub release details link is included for every outcome.
+
 ## POSIX installer
 
 The generated POSIX bootstrap skips the archive download for a matching `cz-cli --version` only when every file in `CLICKZETTA_RUNTIME_ASSETS` exists beside the resolved native executable. For the official npm launcher on PATH, the bootstrap uses the launcher's installed platform resolver to locate that executable. In Git Bash, MSYS2, and Cygwin, it recognizes npm's global and local shell shim layouts and uses `cygpath` when available to translate Windows paths. It follows executable symlinks because the runtime loads assets beside `process.execPath`.
