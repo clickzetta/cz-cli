@@ -9,7 +9,7 @@ const RUN_DETAIL = "/ide-admin/v1/taskInst/getDetail"
 const PARAMETER_FIELDS = new Set(["paramValueList", "inputParamValueList", "outputParamValueList"])
 
 function debugString(value: unknown): string {
-  const text = JSON.stringify(value)
+  const text = JSON.stringify(value) ?? String(value)
   return text.length > 2000 ? `${text.slice(0, 2000)}...<truncated>` : text
 }
 
