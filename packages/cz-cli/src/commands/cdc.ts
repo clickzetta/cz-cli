@@ -23,6 +23,8 @@ import {
   offlineCdcTask,
   listRealtimeTasks,
   listPipelineTables,
+  queryTasksByTable,
+  type TableMatchType,
   listWorkspaceParams,
   getTaskGroupDetail,
   startCdcTables,
@@ -37,6 +39,7 @@ import {
 import { commandGroup } from "../command-group.js"
 import type { GlobalArgs } from "../cli.js"
 import { error, success, isHandledCliError } from "../output/index.js"
+import { logOperation } from "../logger.js"
 import { resolveTaskId, resolveFolderIdByName } from "../resolver.js"
 import { getStudioContext } from "./studio-context.js"
 import { resolveDatasource, parseDsType } from "./datasource.js"
@@ -60,6 +63,17 @@ import {
 
 type Args = Record<string, unknown> & { format?: GlobalArgs["format"] }
 type RecordValue = Record<string, unknown>
+const TABLE_MATCH_TYPES: Record<string, TableMatchType> = {
+  exact: "MATCH",
+  like: "LIKE",
+  prefix: "START_WITH",
+  suffix: "END_WITH",
+}
+const PIPELINE_TYPE_NAMES: Record<number, string> = {
+  1: "MULTI_TABLE_MIRROR",
+  2: "MULTI_TABLE_MERGE",
+  3: "DATABASE_MIRROR",
+}
 class CdcError extends Error {
   constructor(
     readonly code: string,
@@ -1195,6 +1209,71 @@ export function registerCdcCommands(
           pageSize,
         })
         success({ tasks: r.data }, { format: args.format, rowsKey: "tasks" })
+      }),
+    )
+    .command(
+      "lookup",
+      "Find which realtime pipelines sync a source table, by datasource, database and table, across all tasks. One row per source table and pipeline; no rows means no task syncs it.",
+      (b) =>
+        b
+          .option("datasource", { type: "string", demandOption: true, describe: "Source datasource name or ID" })
+          .option("db", { type: "string", describe: "Source database (exact match)" })
+          .option("schema", { type: "string", describe: "Source schema, PostgreSQL only (exact match)" })
+          .option("table", { type: "string", demandOption: true, describe: "Source table name" })
+          .option("match", {
+            type: "string",
+            choices: Object.keys(TABLE_MATCH_TYPES),
+            default: "exact",
+            describe: "How --table is matched: exact, like (contains), prefix or suffix",
+          })
+          .option("page", { type: "number", default: 1, describe: "Page index (default: 1)" })
+          .option("page-size", { type: "number", default: 20, describe: "Page size (default: 20, max: 200)" }),
+      handle(async (args) => {
+        const format = args.format
+        const page = args.page as number
+        if (!Number.isSafeInteger(page) || page < 1) {
+          error("INVALID_ARGUMENTS", "--page must be a positive integer", { format, exitCode: 2 })
+          return
+        }
+        const pageSize = args["page-size"] as number
+        if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) {
+          error("INVALID_ARGUMENTS", "--page-size must be between 1 and 200", { format, exitCode: 2 })
+          return
+        }
+        const sc = await getStudioContext(args)
+        const ds = await resolveDatasource(sc, String(args.datasource))
+        const exact = (value: unknown) => (value ? { type: "MATCH" as const, value: String(value) } : undefined)
+        const resp = await queryTasksByTable(sc, {
+          datasourceId: ds.id,
+          sourceDb: exact(args.db),
+          sourceSchema: exact(args.schema),
+          sourceTable: { type: TABLE_MATCH_TYPES[args.match as string]!, value: String(args.table) },
+          page,
+          pageSize,
+        })
+        const data = resp.data ?? {}
+        const rows = (data.list ?? []).map((row) => ({
+          task_id: row.taskPipelineId,
+          task_name: row.taskName,
+          pipeline_type: PIPELINE_TYPE_NAMES[Number(row.pipelineType)] ?? row.pipelineType,
+          pipeline_status: row.pipelineStatus,
+          datasource_id: row.datasourceId,
+          source_db: row.sourceDb,
+          source_schema: row.sourceSchema,
+          source_table: row.sourceTable,
+          target_db: row.targetDb,
+          target_schema: row.targetSchema,
+          target_table: row.targetTable,
+          snapshot_task_status: row.snapshotTaskStatus,
+        }))
+        logOperation("task cdc lookup", { ok: true, rows: rows.length })
+        success(rows, {
+          format,
+          aiMessage:
+            rows.length === 0 && (data.total ?? 0) === 0
+              ? `No pipeline syncs ${args.table} of datasource '${ds.name}' (id ${ds.id}).`
+              : `Page ${args.page}, showing ${rows.length} of ${data.total ?? rows.length} rows (one per source table and pipeline) for datasource '${ds.name}' (id ${ds.id}).`,
+        })
       }),
     )
   y = y.command("schedule", "Inspect or pause/resume scheduled launches", (g) => {

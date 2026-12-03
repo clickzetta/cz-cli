@@ -27,6 +27,8 @@ export interface ClientOptions {
    */
   tokens: TokenSource
   customHeaders?: Record<string, string>
+  /** Omit untrusted response text from HTTP and JSON parsing errors. */
+  omitResponseBodyInErrors?: boolean
   traceparent?: string
   timeout?: number
   /** Cancellation covers requests, credential waits and retry backoff. */
@@ -136,17 +138,21 @@ async function doRequest<T>(
         rotatedCredential = undefined
         headers = buildHeaders(opts, credential)
       }
+      // A multipart upload goes as is: fetch writes its own Content-Type with the boundary.
       const resp = await fetch(url, {
         method,
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        headers:
+          body instanceof FormData
+            ? Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-type"))
+            : headers,
+        body: body instanceof FormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
         signal: deadline.signal,
       })
       const text = await resp.text()
       if (!resp.ok) {
         const apiErr = new ClickZettaApiError(
           `HTTP_${resp.status}`,
-          `HTTP ${resp.status}: ${text.slice(0, 1000)}`,
+          opts.omitResponseBodyInErrors ? `HTTP ${resp.status}` : `HTTP ${resp.status}: ${text.slice(0, 1000)}`,
           resp.status,
         )
         if (NON_RETRYABLE_STATUS.has(resp.status)) throw apiErr
@@ -170,7 +176,11 @@ async function doRequest<T>(
       try {
         return JSON.parse(text) as T
       } catch {
-        throw new ClickZettaApiError("PARSE_ERROR", `Invalid JSON response: ${text.slice(0, 200)}`, 0)
+        throw new ClickZettaApiError(
+          "PARSE_ERROR",
+          opts.omitResponseBodyInErrors ? "Invalid JSON response" : `Invalid JSON response: ${text.slice(0, 200)}`,
+          0,
+        )
       }
     } catch (err) {
       opts.signal?.throwIfAborted()

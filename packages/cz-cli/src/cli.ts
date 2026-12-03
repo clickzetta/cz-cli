@@ -5,6 +5,7 @@ import { withClickZettaProfileOption } from "./clickzetta-profile-option.js"
 import { suggestClosest } from "./suggest.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
 import { UsageError } from "./usage-error.js"
+import { isMissingTaskParamTypeValue, TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAM_TYPE_USAGE, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
 import type { CliArgs } from "./connection/config.js"
 
 export interface GlobalArgs extends CliArgs {
@@ -45,7 +46,8 @@ function collapseDuplicateScalars(argv: Record<string, unknown>, instance: unkno
     if (key === "_" || key === "$0" || key === "--") continue
     if (Array.isArray(value) && !declaredArrays.has(key) && value.length > 1) {
       // Task scheduling rejects repeated activation modes.
-      if (kebab(key) === "schedule-created-type") continue
+      // Each task parameter type occurrence must be validated.
+      if (kebab(key) === "schedule-created-type" || kebab(key) === "param-type") continue
       argv[key] = value[value.length - 1]
     }
   }
@@ -216,7 +218,29 @@ export function coalesceJsonArrayOptionArgs(args: string[]): string[] {
 export const INVOCATION_ARGS_KEY = "__czInvocationArgs"
 
 export function createCli(args: string[]) {
-  const cli = withClickZettaProfileOption(yargs(coalesceJsonArrayOptionArgs(args)))
+  const hasParams = args.some((arg) => TASK_PARAMS_FLAG.test(arg))
+  const hasParam = args.some((arg) => TASK_PARAM_FLAG.test(arg))
+  const hasParamType = args.some((arg) => TASK_PARAM_TYPE_FLAG.test(arg))
+  const optionEnd = args.indexOf("--")
+  const options = optionEnd < 0 ? args : args.slice(0, optionEnd)
+  const hasDottedParams = options.some((arg) => {
+    const flag = arg.match(TASK_PARAMS_FLAG)
+    return flag?.[1] === "--" && flag[2] === "."
+  })
+  const hasDottedParam = options.some((arg) => {
+    const flag = arg.match(TASK_PARAM_FLAG)
+    return flag?.[1] === "--" && flag[2] === "."
+  })
+  const hasDottedParamType = options.some((arg) => {
+    const flag = arg.match(TASK_PARAM_TYPE_FLAG)
+    return flag?.[1] === "--" && flag[2] === "."
+  })
+  // yargs strips one pair of literal quotes from inline array values, but
+  // keeps them with nargs: 1. Restore that behavior for task parameter types.
+  const parserArgs = hasParamType && args[commandTokenIndex(args)] === "task"
+    ? [...options.map((arg) => arg.replace(/^(--(?:param-type|paramType)=)(["'])([\s\S]*)\2$/, "$1$3")), ...args.slice(options.length)]
+    : args
+  const cli = withClickZettaProfileOption(yargs(coalesceJsonArrayOptionArgs(parserArgs)))
   Object.defineProperty(cli, INVOCATION_ARGS_KEY, {
     value: args,
     enumerable: false,
@@ -324,6 +348,9 @@ export function createCli(args: string[]) {
     // needed here — a NaN in argv IS a rejected value. check() reports through
     // the fail handler, i.e. USAGE_ERROR with exit 2, like any other bad value.
     .check((argv) => {
+      if (hasDottedParams) throw new UsageError(TASK_PARAMS_USAGE)
+      if (hasDottedParam) throw new UsageError(TASK_PARAM_USAGE)
+      if (hasDottedParamType) throw new UsageError(TASK_PARAM_TYPE_USAGE)
       const invalid = new Set<string>()
       for (const [key, value] of Object.entries(argv)) {
         if (key === "_" || key === "$0" || key === "--") continue
@@ -345,6 +372,7 @@ export function createCli(args: string[]) {
     }, /* applyBeforeValidation */ true)
     .strict()
     .fail((msg, err, failYargs) => {
+      if (isMissingTaskParamTypeValue(err)) err = new UsageError(TASK_PARAM_TYPE_USAGE)
       // Our own validators (see the check() above) report through UsageError so
       // they get the USAGE_ERROR envelope; anything else is a real exception and
       // must keep propagating rather than being relabelled as bad usage.
@@ -361,10 +389,13 @@ export function createCli(args: string[]) {
         failYargs.showHelp((help: string) => process.stdout.write(help + "\n"))
         throw new SubcommandHelpShown()
       }
+      // Yargs can quote stray parameter fragments in its diagnostics.
+      const redactParams = !err && (hasParams || hasParam || hasParamType)
+      if (redactParams) msg = hasParams ? TASK_PARAMS_USAGE : hasParam ? TASK_PARAM_USAGE : TASK_PARAM_TYPE_USAGE
       // A UsageError carries OUR message, already complete. Running it through the
       // scan below could append "Did you mean '--limit'?" to a message about a
       // perfectly valid flag, because the scan only looks at the raw tokens.
-      const selfReported = err instanceof UsageError
+      const selfReported = redactParams || err instanceof UsageError
       const KNOWN_FLAGS = KNOWN_GLOBAL_FLAGS
       const KNOWN_COMMANDS = KNOWN_TOP_COMMANDS
       const knownFlagSet = new Set(KNOWN_FLAGS)

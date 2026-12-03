@@ -1,11 +1,15 @@
 # cli 容易踩的坑
 
-每条按「什么时候会踩 → 结论和条件 → 证据 → 下次怎么做」写。改 `packages/cz-cli` 或 `packages/clickzetta-sdk` 前先读一遍；发现新坑或某条已失效，按[记忆协议](../maintenance/memory-workflow.md)记录。
+每条按「什么时候会踩 → 结论和条件 → 证据 → 下次怎么做」写。改 `packages/cz-cli` 或 `packages/clickzetta-sdk` 前先读一遍；发现新坑或某条已失效，附上具体 Issue/PR 或源码证据直接更新本文件。
 
 ## 认证与身份
 
+- **私有化部署认证入口与多步认证**：核对实际部署的认证端点与完整响应，公有云域名惯例不一定适用；立即返回 token 的单测覆盖不到多步认证。MFA 或二次挑战表示认证尚未完成，不能当作密码错误或登录成功，也绝不能为跑通测试而关闭校验。参考 [authentication.md](authentication.md) 与 [account-login.ts](../../packages/cz-cli/src/commands/account-login.ts)。
+
 - **判断认证失败**：只认结构化的 `ClickZettaApiError.statusCode === 401`，不要在错误信息里搜 "401"。Job ID 里经常带 401，误判会触发凭据轮换并重复提交 SQL。证据：[#187](https://github.com/clickzetta/cz-cli/pull/187)。
 - **token 过期时间**：`expireTimeMs` 是时长（毫秒），不是时间点，绝对过期时间是 `obtainedAt + expireTimeMs`。当成时间点会让 status 显示 1970 年、`expires_in_s` 为 0。新增 token 来源时照 [login-browser.ts](../../packages/cz-cli/src/commands/login-browser.ts) 的写法填。证据：[types/index.ts](../../packages/clickzetta-sdk/src/types/index.ts)。
+- **Serialize cross-process OAuth refresh and lock all `profiles.toml` mutations**: when touching OAuth token rotation or any command that writes `profiles.toml`, remember that OAuth refresh tokens are single-use with token-family reuse revocation. Concurrent unlocked refreshes submitting the same `refresh_token`, or another CLI command overwriting `profiles.toml` from an unlocked snapshot and reverting a newly rotated `refresh_token` back to a spent one, trigger `invalid_grant` and can revoke the entire session family. Keep `TokenStore.withLock` double-checked reloads before `/oauth2/token`, route every `profiles.toml` write (including `profile`, `auth logout`, `workspace use`, `setup`, and startup migrations) through `mutateProfilesFile` under `profiles.toml.lock`, and ensure lockfiles are unlinked on release. Evidence: [token.ts](../../packages/clickzetta-sdk/src/auth/token.ts), [profile-store.ts](../../packages/cz-cli/src/connection/profile-store.ts), [file-lock.ts](../../packages/cz-cli/src/connection/file-lock.ts), [oauth-file-refresh.test.ts](../../packages/cz-cli/test/oauth-file-refresh.test.ts).
+- **Distinguish short-lived `access_token` expiry from OAuth session expiry**: when updating `auth status`, `auth list`, or agent auth preflight checks, note that `expire_time_ms` only tracks the short-lived `access_token` window. As long as `[oauth.<name>]` holds a non-empty `refresh_token`, the SDK renews the token automatically on the next request, so `expired` must stay `false` (with `access_token_expired` and `renewable` surfaced separately on `auth status`) rather than misleading users or agents into re-running `auth login`; conversely, after `auth logout <name> --keep-profiles` deletes `[oauth.<name>]`, `auth status` must report `logged_in: false`. Evidence: [auth.ts](../../packages/cz-cli/src/commands/auth.ts), [auth-profile-override.test.ts](../../packages/cz-cli/test/auth-profile-override.test.ts), [auth-list-format.test.ts](../../packages/cz-cli/test/auth-list-format.test.ts).
 - **`oauthLoginParam`**：只有显式的 OAuth 登录才附加。混进 PAT 或密码登录，门户会整单返回 5014。证据：[login.ts](../../packages/clickzetta-sdk/src/auth/login.ts)。
 - **SDK 认证**：传 `tokens: TokenSource`，不要传 token 字符串（`ClientOptions.token` 已删除），这样 401 时才能轮换。只有字符串时用 `staticTokenSource` 包一层。证据：[client.ts](../../packages/clickzetta-sdk/src/client.ts)。
 - **Studio 和 Analytics Agent 的身份**：userId 和 tenantId 从 [context.ts](../../packages/cz-cli/src/connection/context.ts) 的 `identity()` 取，不要在命令里自己拼；401 刷新后整个重建 studio 上下文。以前 401 回退时换错过租户。
@@ -18,7 +22,7 @@
 
 ## SQL 与命令参数
 
-- **写操作判断**：不要对 SQL 原文跑正则。先去掉字符串和注释、跳过 CTE，再找括号深度为 0 的关键字；看不懂的 SQL 一律当写操作。新的写动词加进 [readonly.ts](../../packages/clickzetta-sdk/src/sql/readonly.ts) 的 `WRITE` 并补测试。证据：[#194](https://github.com/clickzetta/cz-cli/pull/194)。
+- **Use the SDK scanner for SQL write checks.** The SDK classifier checks unquoted SQL for write keywords, including inside CTE bodies. The CLI's `DELETE`/`UPDATE` guard skips leading CTEs to locate the outer statement and checks for a `WHERE` at that statement's depth. Follow the [SQL write approval contract](sql.md#写入审批) for unfamiliar statements and syntax the scanner cannot track. When adding a write verb, update the [SDK classifier](../../packages/clickzetta-sdk/src/sql/readonly.ts) and extend the [CLI regression tests](../../packages/cz-cli/test/sql-readonly.test.ts). [PR #126](https://github.com/clickzetta/cz-cli/pull/126), [PR #194](https://github.com/clickzetta/cz-cli/pull/194)
 - **写操作门挡不住跳过权限的调用方**：外部 Agent（通过 [MCP 或客户端集成](skills.md) 接入时）若被配置为自动放行工具调用或直接附带 `--write` 执行 cz-cli，这时 `WRITE_NOT_ALLOWED` 不会停下来等人确认。要真正挡住外部 Agent 写操作，得在调用端权限配置或 cz-cli 侧强制限制，光改 SQL 只读判断不够。见 [Data Agent](data-agent.md#写操作门)。
 - **`--limit`**：yargs 会把 `--no-limit` 解析成 0，所以 `--limit 0` 表示不限制；负数和小数报 `USAGE_ERROR`。table 和 schema 命令共用 `parseLimit`。证据：[#193](https://github.com/clickzetta/cz-cli/pull/193)。
 - **cron 转换**：转换器表达不了的写法要么拒绝要么等价转换，不能悄悄改语义；但 Studio 里已存的 cron，用户没改就原样写回，不要重新校验后报错。证据：[#192](https://github.com/clickzetta/cz-cli/pull/192)、[#198](https://github.com/clickzetta/cz-cli/pull/198)。

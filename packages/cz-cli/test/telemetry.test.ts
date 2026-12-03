@@ -96,6 +96,16 @@ test("parseTrackingArgs does not let a value-less flag claim the next token", ()
   expect(args.debug).toBe("true")
 })
 
+test("parseTrackingArgs keeps SQL that follows either masking flag positional", () => {
+  const statement = "select label from sample_table"
+  for (const flag of ["mask", "no-mask"]) {
+    expect(parseTrackingArgs(["sql", `--${flag}`, statement])).toEqual({
+      positional: ["sql", statement],
+      args: { [flag]: "true" },
+    })
+  }
+})
+
 test("parseTrackingArgs still records the neighbour of a flag that takes a value", () => {
   // The two names declared BOTH ways stay out of VALUELESS_FLAGS, so their real values
   // are still captured — and still redacted when they are credentials.
@@ -114,6 +124,24 @@ test("parseTrackingArgs redacts --password and --pat=inline forms too", () => {
   // `username` is not in SENSITIVE_KEYS, so its value is recorded as before — the fix
   // is scoped to values that must never be stored, not to positional accuracy.
   expect(spaced.args["_positional"]).toBe("s u")
+})
+
+test("parseTrackingArgs redacts malformed parameter flags before generic flag collection", () => {
+  const opaque = "synthetic-opaque-param"
+  const result = parseTrackingArgs([
+    "task", "save-content", "123", "--debug",
+    "-params", `{"month":"${opaque}"}`, "---param", `--${opaque}`, `month=${opaque}`,
+    "--param-type", `${opaque}=manual`,
+    "--poll-interval", "5",
+  ])
+  expect(result.args).toMatchObject({
+    debug: "true",
+    params: "<redacted>",
+    param: "<redacted>",
+    "param-type": "<redacted>",
+    "poll-interval": "5",
+  })
+  expect(JSON.stringify(result)).not.toContain(opaque)
 })
 
 test("parseTrackingArgs redacts datasource connection credentials and JDBC URLs", () => {
