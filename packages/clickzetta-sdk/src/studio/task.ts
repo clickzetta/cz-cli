@@ -53,6 +53,8 @@ export interface SaveTaskContentParams {
   inputParamValueList?: unknown[]
   outputParamValueList?: unknown[]
   adhocConfigs?: string
+  baseVersion?: number
+  expectedDraftRevision?: string
 }
 
 export interface SaveTaskConfigParams {
@@ -98,6 +100,8 @@ export interface SaveTaskConfigParams {
   fileDescription?: string
   useFlowConfig?: boolean
   paramValueList?: unknown[]
+  baseVersion?: number
+  expectedDraftRevision?: string
 }
 
 export interface SubmitTaskParams {
@@ -224,6 +228,8 @@ export function saveTaskContent(config: StudioConfig, params: SaveTaskContentPar
       ...(params.outputParamValueList !== undefined && { outputParamValueList: params.outputParamValueList }),
       ...(params.replaceEscapedChars !== undefined && { replace_escaped_chars: params.replaceEscapedChars }),
       ...(params.adhocConfigs !== undefined && { adhocConfigs: params.adhocConfigs }),
+      ...(params.baseVersion !== undefined && { baseVersion: params.baseVersion }),
+      ...(params.expectedDraftRevision !== undefined && { expectedDraftRevision: params.expectedDraftRevision }),
     },
   )
 }
@@ -279,6 +285,8 @@ export function saveTaskConfig(config: StudioConfig, params: SaveTaskConfigParam
       ...(params.fileDescription !== undefined && { fileDescription: params.fileDescription }),
       ...(params.useFlowConfig !== undefined && { useFlowConfig: params.useFlowConfig }),
       ...(params.paramValueList !== undefined && { paramValueList: params.paramValueList }),
+      ...(params.baseVersion !== undefined && { baseVersion: params.baseVersion }),
+      ...(params.expectedDraftRevision !== undefined && { expectedDraftRevision: params.expectedDraftRevision }),
     },
   )
 }

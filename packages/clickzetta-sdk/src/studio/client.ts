@@ -9,7 +9,8 @@ const RUN_DETAIL = "/ide-admin/v1/taskInst/getDetail"
 const PARAMETER_FIELDS = new Set(["paramValueList", "inputParamValueList", "outputParamValueList"])
 
 function debugString(value: unknown): string {
-  const text = JSON.stringify(value)
+  if (value === undefined) return "undefined"
+  const text = JSON.stringify(value) ?? String(value)
   return text.length > 2000 ? `${text.slice(0, 2000)}...<truncated>` : text
 }
 
@@ -69,10 +70,12 @@ export async function studioRequest<T>(
     process.stderr.write(`[debug] studioRequest: ${path} code=${diagnosticCode}\n`)
   }
   if (code !== 0 && code !== "0" && code !== "200" && code !== 200) {
-    throw new ClickZettaApiError(
+    const error = new ClickZettaApiError(
       diagnosticCode,
       (sensitiveResponse ? undefined : resp.message) ?? `Studio API error (code=${diagnosticCode})`,
     )
+    error.requestId = resp?.requestId
+    throw error
   }
   return resp
 }

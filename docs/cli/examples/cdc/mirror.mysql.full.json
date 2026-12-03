@@ -1,0 +1,108 @@
+{
+  "sync_type": "multi",
+  "source_datasource_name": "xl_test_mysql8",
+  "source_ds_type": "mysql",
+  "sink_datasource_name": "LAKEHOUSE_wanxin_test_08",
+  "sink_schema": "public",
+  "jobs": [
+    {
+      "source_schema": "app_db",
+      "source_table": "orders"
+    },
+    {
+      "source_schema": "app_db",
+      "source_table": "customers"
+    }
+  ],
+  "naming": {
+    "schema_mode": "custom",
+    "schema_template": "{SOURCE_DATABASE}_test_name",
+    "table_mode": "custom",
+    "table_template": "{SOURCE_TABLE}_rt"
+  },
+  "column": {
+    "extraCol": [
+      {
+        "name": "__databasename__",
+        "nullable": false,
+        "type": "String",
+        "value": "{{DATABASE_NAME}}"
+      },
+      {
+        "name": "__tablename__",
+        "nullable": false,
+        "type": "String",
+        "value": "{{TABLE_NAME}}"
+      },
+      {
+        "name": "__eventts__",
+        "nullable": false,
+        "type": "Bigint",
+        "value": "{{EVENT_TS}}"
+      },
+      {
+        "name": "tenant",
+        "type": "String",
+        "fieldType": "static",
+        "value": "acme"
+      }
+    ]
+  },
+  "partitionTemplate": [
+    {
+      "partitionName": "orders_event_day",
+      "partitionPkPosition": "after",
+      "scopes": {
+        "type": "source",
+        "tables": ["20261.app_db.orders"]
+      },
+      "partitionRules": [
+        {
+          "mode": "derived",
+          "sourceCol": "event_time",
+          "dataType": "dateTime",
+          "partitionCol": "dt",
+          "transfer": {
+            "format": "yyyy-MM-dd",
+            "timeUnit": "day"
+          },
+          "defaultValue": "event_ts"
+        }
+      ]
+    }
+  ],
+  "setting": {
+    "groupingStrategy": {
+      "strategy": "SIZE",
+      "batchSize": 10,
+      "connections": 4
+    },
+    "colBlackList": [
+      {
+        "type": "all",
+        "columns": ["payload"]
+      },
+      {
+        "type": "table",
+        "workspace": "wanxin_test_08",
+        "schema": "app_db_test_name",
+        "table": "orders_rt",
+        "datasourceId": 20261,
+        "sourceSchema": "app_db",
+        "sourceTable": "orders",
+        "columns": ["phone"]
+      }
+    ]
+  },
+  "dirtyDataEnabled": true,
+  "source_event_types": ["c", "u", "d", "t"],
+  "vc": "SYNC_VC",
+  "params": {
+    "task": {
+      "step1.taskmanager.memory.process.size": "2000m",
+      "pod.limit.memory": "2Gi"
+    },
+    "workspace": ["biz_date"],
+    "task_group": ["shared_owner"]
+  }
+}

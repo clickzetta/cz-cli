@@ -3,6 +3,7 @@ import { OperationalError } from "./errors.js"
 export interface ApiResponse<T = unknown> {
   code: number | string
   message?: string
+  requestId?: string
   msg?:string
   count?: number
   pageIndex?:number
@@ -24,6 +25,7 @@ export interface SqlJobResponse {
  * hierarchy (see `./errors.ts`) will still match this class.
  */
 export class ClickZettaApiError extends OperationalError {
+  requestId?: string
   constructor(
     code: string,
     message: string,
