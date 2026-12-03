@@ -1,0 +1,12 @@
+{
+  "tables": [
+    {
+      "source_schema": "sales",
+      "source_table": "orders_new"
+    },
+    {
+      "source_schema": "sales",
+      "source_table": "customers_new"
+    }
+  ]
+}

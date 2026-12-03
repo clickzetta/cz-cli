@@ -353,7 +353,7 @@ describe("catalog of real command payload shapes", () => {
       rows: 1,
     },
     {
-      site: "task.ts:538 — task cdc tables",
+      site: "cdc.ts — task cdc table list",
       payload: { data: { task_id: 7, tables: [{ id: 1, name: "t1" }, { id: 2, name: "t2" }] } },
       rowsKey: "tables",
       rows: 2,

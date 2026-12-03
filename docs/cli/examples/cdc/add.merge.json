@@ -1,0 +1,20 @@
+{
+  "virtual_tables": [
+    {
+      "target_schema": "public",
+      "target_table": "payments_merged",
+      "rules": [
+        {
+          "schema_filter": {
+            "condition": "equals",
+            "value": "sales"
+          },
+          "table_filter": {
+            "condition": "regex",
+            "value": "^payments_[0-9]+$"
+          }
+        }
+      ]
+    }
+  ]
+}

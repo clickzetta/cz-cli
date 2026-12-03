@@ -1,0 +1,111 @@
+{
+  "source_datasource_name": "pg17",
+  "source_ds_type": "postgresql",
+  "sink_datasource_name": "LAKEHOUSE_wanxin_test_08",
+  "sink_schema": "public",
+  "virtual_tables": [
+    {
+      "target_schema": "public",
+      "target_table": "orders_merged",
+      "rules": [
+        {
+          "schema_filter": {
+            "condition": "equals",
+            "value": "public"
+          },
+          "table_filter": {
+            "condition": "regex",
+            "value": "^orders_[0-9]+$"
+          }
+        }
+      ],
+      "extension_fields": [
+        {
+          "name": "__databasename__",
+          "nullable": false,
+          "type": "String",
+          "value": "{{DATABASE_NAME}}",
+          "primary": true
+        },
+        {
+          "name": "__schemaname__",
+          "nullable": false,
+          "type": "String",
+          "value": "{{SCHEMA_NAME}}",
+          "primary": true
+        },
+        {
+          "name": "__tablename__",
+          "nullable": false,
+          "type": "String",
+          "value": "{{TABLE_NAME}}",
+          "primary": true
+        },
+        {
+          "name": "__eventts__",
+          "nullable": false,
+          "type": "Bigint",
+          "value": "{{EVENT_TS}}"
+        }
+      ]
+    }
+  ],
+  "partitionTemplate": [
+    {
+      "partitionName": "merged_orders_event_day",
+      "partitionPkPosition": "after",
+      "scopes": {
+        "type": "sink",
+        "tables": [
+          "public.orders_merged"
+        ]
+      },
+      "partitionRules": [
+        {
+          "mode": "derived",
+          "sourceCol": "event_time",
+          "dataType": "dateTime",
+          "partitionCol": "dt",
+          "transfer": {
+            "format": "yyyy-MM-dd",
+            "timeUnit": "day"
+          },
+          "defaultValue": "event_ts"
+        }
+      ]
+    }
+  ],
+  "setting": {
+    "groupingStrategy": {
+      "strategy": "SIZE",
+      "batchSize": 10,
+      "connections": 4
+    },
+    "colBlackList": [
+      {
+        "type": "all",
+        "columns": [
+          "payload"
+        ]
+      },
+      {
+        "type": "table",
+        "workspace": "wanxin_test_08",
+        "schema": "public",
+        "table": "orders_merged",
+        "sourceSchema": "public",
+        "sourceTable": "orders_merged",
+        "columns": [
+          "phone"
+        ]
+      }
+    ]
+  },
+  "dirtyDataEnabled": false,
+  "source_event_types": [
+    "c",
+    "u",
+    "d"
+  ],
+  "vc": "SYNC_VC"
+}

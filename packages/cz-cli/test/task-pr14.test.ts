@@ -217,40 +217,8 @@ describe("datasource check-cdc", () => {
   })
 })
 
-// ── 5. dsType whitelist (create-realtime-sync blocks unsupported) ───────
-
-describe("create-realtime-sync dsType whitelist", () => {
-  test("blocks Kafka datasource with UNSUPPORTED_DATASOURCE", async () => {
-    const listR = await execute("datasource list --type kafka --page-size 1")
-    const listJ = json(listR)
-    const data = (listJ.data as Record<string, unknown>[]) ?? []
-    if (data.length === 0) { console.log("⊘ skip: no Kafka datasource"); return }
-    const dsName = data[0].name as string
-
-    // Need a valid folder id — use root (0) for test
-    const ts1 = Date.now() % 99999
-    const r = await execute(`task create-realtime-sync pr14_kafka_${ts1} --folder 0 --source "${dsName}" --database test`)
-    expect(r.exitCode).not.toBe(0)
-    const j = json(r)
-    expect(j.error).toBeDefined()
-    expect((j.error as Record<string, unknown>).code).toBe("UNSUPPORTED_DATASOURCE")
-  })
-
-  test("blocks Oracle create-realtime-sync at backend (check-cdc rejects)", async () => {
-    const listR = await execute("datasource list --type oracle --page-size 1")
-    const listJ = json(listR)
-    const data = (listJ.data as Record<string, unknown>[]) ?? []
-    if (data.length === 0) { console.log("⊘ skip: no Oracle datasource"); return }
-    const dsName = data[0].name as string
-
-    const ts = Date.now() % 100000
-    const r = await execute(`task create-realtime-sync pr14_ora_${ts} --folder 0 --source "${dsName}" --database XE --skip-check`)
-    expect(r.exitCode).not.toBe(0)
-    const j = json(r)
-    expect(j.error).toBeDefined()
-    // Either whitelist rejection, backend NPE, or CDC check failure — all errors
-  })
-})
+// Legacy realtime entry points were removed by the unified CDC command migration.
+// Offline parser/HTTP coverage lives in cdc-commands.test.ts.
 
 // ── 6. task status — returns edit_state ─────────────────────────────────
 
@@ -464,7 +432,7 @@ describe("help texts", () => {
     const out = help(["task", "create-setup", "--help"])
     expect(out).toMatch(/One-step|create \+ save-content/)
     expect(out).toMatch(/daily 09:30/)
-    expect(out).toMatch(/create-realtime-sync/)
+    expect(out).toMatch(/task cdc mirror/)
   })
 
   test("datasource list --help cross-references test command", () => {

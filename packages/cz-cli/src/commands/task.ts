@@ -13,22 +13,12 @@ import {
   saveFlowNodeContent, getFlowNodeDetail, saveFlowNodeConfig,
   getInstanceStats, getTaskRunStats,
   getAllDownstream, previewScheduleInstanceTimes,
-  saveCdcTask,
   startCdcTask,
   stopCdcTask,
   getCdcTaskRunStatus,
-  offlineCdcTask,
-  startCdcTables,
-  stopCdcTables,
-  resyncCdcTables,
-  pauseCdcTables,
-  recoverCdcTables,
-  listRealtimeTasks,
-  listPipelineTables,
   parseTaskDependencyOut,
   startRealtimeTask,
   stopRealtimeTask,
-  listPgSlots,
   listPgPublications,
   taskPreCheck,
   resolveVclusterId,
@@ -61,6 +51,7 @@ import { resolveConnectionConfig } from "../connection/config.js"
 import { resolveDatasource } from "./datasource.js"
 import { convertAgentCron, cronNextRuns, type CronResult } from "../cron-adapter.js"
 import { registerTaskIntegrationCommands } from "./integration.js"
+import { registerCdcCommands } from "./cdc.js"
 import {
   StudioCdcDeployStatus,
   StudioCdcRunStatus,
@@ -96,6 +87,249 @@ import {
   taskRunTypeName,
   taskTypeName,
 } from "../studio-contracts.js"
+
+async function handleTaskStatus(argv: Record<string, unknown> & { format?: GlobalArgs["format"] }) {
+  const format = argv.format
+  try {
+    const sc = await ctx(argv)
+    const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
+
+    // Parallel: draft detail + config + deployed schedule detail
+    // Pre-fetch getDetail to know fileType before deciding whether to call CDC run status
+    const detail = await getTaskDetail(sc, fileId)
+    const detailData = (detail.data && typeof detail.data === "object" ? detail.data : {}) as Record<string, unknown>
+    const detailObj = (typeof detailData.taskDetail === "object" && detailData.taskDetail !== null
+      ? detailData.taskDetail : detailData) as Record<string, unknown>
+    const fileType = Number(detailObj.fileType ?? 0)
+    const isCdcType = CDC_FILE_TYPES.has(fileType)
+
+    const currentVersion = Number(detailObj.currentVersion ?? detailData.currentVersion ?? 0)
+    let cdcStatusError: { code?: string; message: string } | undefined
+    const onCdcStatusError = (cause: unknown) => {
+      const failure = cause as Error & { code?: string }
+      cdcStatusError = { code: failure.code, message: failure.message ?? String(cause) }
+      return null
+    }
+    const [config, publishedVersionResp, scheduleResp, cdcRunResp] = await Promise.all([
+      getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId }),
+      currentVersion > 0
+        ? getTaskPublishedVersionDetail(sc, {
+          projectId: sc.projectId,
+          dataFileId: fileId,
+          dataFileVersion: currentVersion,
+        }).catch(() => null)
+        : Promise.resolve(null),
+      studioRequest(sc, "/ide-admin/v1/scheduleTask/getDetail",
+        { scheduleTaskId: fileId, projectId: sc.projectId },
+        { env: "prod" },
+      ).catch(() => null),
+      isCdcType
+        ? (fileType === StudioFileType.RealTimeDI
+          ? getCdcTaskRunStatus(sc, fileId).catch(onCdcStatusError)           // REALTIME: use fileId directly
+          : detailObj.cdcTaskId != null
+            ? getCdcTaskRunStatus(sc, Number(detailObj.cdcTaskId)).catch(onCdcStatusError)  // MULTI_REALTIME: use cdcTaskId
+            : Promise.resolve(null))   // not yet deployed, no cdcTaskId
+        : Promise.resolve(null),
+    ])
+
+    const configData = (config.data && typeof config.data === "object" ? config.data : {}) as Record<string, unknown>
+    const scheduleConfig = convertConfigFields(extractTaskConfigDetail(configData))
+    const publishedVersionData = (publishedVersionResp?.data && typeof publishedVersionResp.data === "object"
+      ? publishedVersionResp.data
+      : null) as Record<string, unknown> | null
+    const publishedSchedule = publishedVersionData ? convertConfigFields(extractTaskConfigDetail(publishedVersionData)) : undefined
+    const needsPublish = schedulesNeedPublish(scheduleConfig, publishedSchedule) || (isCdcType && Number(detailObj.fileFlowStatus ?? detailObj.fileStatus ?? 0) !== StudioTaskEditState.Published)
+
+    const editState = Number(detailObj.fileFlowStatus ?? detailObj.fileStatus ?? 0)
+
+    const scheduleData = scheduleResp?.data as Record<string, unknown> | null | undefined
+
+    const cdcRunStatusNames: Record<number, string> = {
+      [StudioCdcRunStatus.Running]: "running",
+      [StudioCdcRunStatus.Stopped]: "stopped",
+    }
+    let cdcRunStatus: string | undefined
+    if (isCdcType) {
+      if (cdcRunResp) {
+        const cdcRunData = (cdcRunResp.data && typeof cdcRunResp.data === "object" ? cdcRunResp.data : {}) as Record<string, unknown>
+        const taskStatus = Number(cdcRunData.taskStatus ?? -1)
+        cdcRunStatus = (cdcRunData.taskStatusName as string | undefined)
+          ?? cdcRunStatusNames[taskStatus]
+          ?? (taskStatus >= 0 ? String(taskStatus) : undefined)
+      } else {
+        // A failed runtime query does not establish a stopped process.
+        const deployStatus = Number(detailObj.deployStatus ?? StudioCdcDeployStatus.NotDeployed)
+        cdcRunStatus = deployStatus >= StudioCdcDeployStatus.Deployed ? "unknown" : "not_deployed"
+      }
+    }
+
+    const cdcDeployStatusNames: Record<number, string> = {
+      [StudioCdcDeployStatus.NotDeployed]: "not_deployed",
+      [StudioCdcDeployStatus.Deployed]: "deployed",
+      [StudioCdcDeployStatus.Running]: "running",
+      [StudioCdcDeployStatus.Stopped]: "stopped",
+      [StudioCdcDeployStatus.Failed]: "failed",
+    }
+    const cdcDeployStatus = isCdcType
+      ? (cdcDeployStatusNames[Number(detailObj.deployStatus ?? StudioCdcDeployStatus.NotDeployed)] ?? String(detailObj.deployStatus ?? "unknown"))
+      : undefined
+
+    logOperation("task status", { ok: true })
+    const publishHint = fileType === StudioFileType.Flow
+      ? `Draft differs from published config. Run: cz-cli task flow submit ${argv.task}`
+      : `Draft differs from published config. Run: cz-cli task deploy ${argv.task}`
+    success({
+      task_id: fileId,
+      task_name: detailObj.dataFileName ?? detailObj.task_name,
+      edit_state: taskEditStateCliName(editState),
+      current_published_version: currentVersion > 0 ? currentVersion : undefined,
+      needs_publish: needsPublish,
+      studio_url: studioUrl(sc, fileId),
+      ...(isCdcType && {
+        cdc_status: cdcRunStatus ?? cdcDeployStatus,
+        ...(cdcStatusError ? { cdc_status_error: cdcStatusError } : {}),
+        cdc_task_id: detailObj.cdcTaskId,
+        note: "CDC/streaming task: use 'task start' to launch, 'task stop' to pause",
+      }),
+      draft: {
+        task_content: detailObj.fileContent ?? detailObj.dataFileContent,
+        cron_express: scheduleConfig.cron_express,
+        vc: scheduleConfig.etl_vc_code,
+        schema: scheduleConfig.schema_name,
+      },
+      draft_schedule: scheduleConfig,
+      published_schedule: publishedSchedule ?? "not deployed",
+      deployed: isCdcType ? (detailObj.deployStatus != null ? { cdc_deploy_status: cdcDeployStatus, cdc_task_id: detailObj.cdcTaskId } : "not deployed") : (scheduleData ?? "not deployed or not accessible"),
+    }, {
+      format,
+      aiMessage: needsPublish ? publishHint : "Draft config matches current published config.",
+    })
+  } catch (err) {
+    reportTaskError(err, format)
+  }
+}
+
+async function handleTaskDeploy(argv: Record<string, unknown> & { format?: GlobalArgs["format"] }) {
+  const format = argv.format
+  try {
+    const sc = await ctx(argv)
+    const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
+    const detail = await getTaskDetail(sc, fileId)
+    const taskDetailData = detail.data as Record<string, unknown> | undefined
+    const taskDetailInner = (typeof taskDetailData?.taskDetail === "object" && taskDetailData?.taskDetail !== null
+      ? taskDetailData.taskDetail : taskDetailData) as Record<string, unknown> | undefined
+    const fileType = Number(
+      taskDetailInner?.fileType ?? taskDetailInner?.file_type ?? 0,
+    )
+    if (fileType === StudioFileType.Flow) {
+      error(
+        "TASK_ERROR",
+        "Flow tasks cannot be published with task online. Use: cz-cli task flow submit <task>",
+        { format },
+      )
+      return
+    }
+    if (UI_ONLY_SYNC_FILE_TYPES.has(fileType)) {
+      const syncTypeName: Record<number, string> = {
+        [StudioFileType.DataIntegration]: "INTEGRATION (single-table sync)",
+        [StudioFileType.RealTimeDI]: "REALTIME (single-table CDC)",
+        [StudioFileType.ContinuousJob]: "STREAMING",
+        [StudioFileType.FullIncrementalSync]: "FULL_INCREMENTAL",
+        [StudioFileType.MultipleRISync]: "MULTI_REALTIME (multi-table CDC)",
+        [StudioFileType.MultipleDISync]: "MULTI_DI (multi-table offline sync)",
+      }
+      const typeName = syncTypeName[fileType] ?? `type=${fileType}`
+      if (fileType === StudioFileType.MultipleRISync || fileType === StudioFileType.MultipleDISync) {
+        const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
+        if (!hasConfig) {
+          const cmd = fileType === StudioFileType.MultipleRISync
+            ? `cz-cli task cdc mirror save ${fileId} --file mirror.json (or cdc merge save for merge)`
+            : `cz-cli task integration setup ${fileId} --sync-type multi --source-datasource <ds> --source-schema <db> --source-tables <t1,t2> --sink-datasource <lh_ds>`
+          error("NO_SYNC_CONFIG", `${syncTypeName[fileType]} task not configured. Run '${cmd}' first.`, { format, exitCode: 2 }); return
+        }
+      } else if (fileType === StudioFileType.DataIntegration) {
+        // INTEGRATION: check both fileContent (field mapping) and hasConfig (schedule)
+        const content = String(taskDetailInner?.fileContent ?? taskDetailData?.fileContent ?? "").trim()
+        // A valid INTEGRATION field-mapping JSON contains at least "jobs" key.
+        // Treat empty string, "null", "{}", "[]" or very short strings as unconfigured.
+        const hasContent = content.length > 10 && content !== "null" && content !== "[]" && content !== "{}"
+        if (!hasContent) {
+          error("NO_INTEGRATION_CONFIG",
+            `INTEGRATION task has no field mapping configured. Run:\n` +
+            `  cz-cli task integration setup ${fileId} --sync-type single --source-datasource <ds> --source-schema <db> --source-table <table> --sink-datasource <lh_ds>\n` +
+            `  cz-cli task save-cron ${fileId} --cron '0 2 * * *' --vc <vc_name>`,
+            { format, exitCode: 2 }); return
+        }
+        const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
+        if (!hasConfig) {
+          error("NO_SCHEDULE_CONFIG",
+            `INTEGRATION task field mapping is saved but schedule is not configured.\n` +
+            `Run: cz-cli task save-cron ${fileId} --cron '0 2 * * *' --vc <vc_name>`,
+            { format, exitCode: 2 }); return
+        }
+      } else if (fileType === StudioFileType.RealTimeDI) {
+        // REALTIME: use create-stream-sync which sets up source/target/schema in one step
+        const content = String(taskDetailInner?.fileContent ?? taskDetailData?.fileContent ?? "").trim()
+        // A valid INTEGRATION field-mapping JSON contains at least "jobs" key.
+        // Treat empty string, "null", "{}", "[]" or very short strings as unconfigured.
+        const hasContent = content.length > 10 && content !== "null" && content !== "[]" && content !== "{}"
+        if (!hasContent) {
+          error("NO_SYNC_CONFIG",
+            `REALTIME task not configured. Use 'cz-cli task create-stream-sync' to create and configure in one step, or open Studio to configure source/target manually: ${studioUrl(sc, fileId)}`,
+            { format, exitCode: 2 }); return
+        }
+        // Warn if no schedule config
+        process.stderr.write(`Warning: REALTIME task — verifying source/target configuration before deploy. Open Studio if deploy fails: ${studioUrl(sc, fileId)}\n`)
+      } else {
+        // All other sync types require Studio UI configuration
+        process.stderr.write(`Warning: ${typeName} task — source/target/field-mapping must be configured in Studio UI before deploying. Open: ${studioUrl(sc, fileId)}\n`)
+      }
+    }
+    if (fileType === StudioFileType.Merge) {
+      const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
+      if (hasConfig === false || hasConfig === 0) {
+        error("NO_MERGE_CONFIG", `MERGE task is not configured. Run: cz-cli task save-merge ${fileId} --dependency <upstream> --status SUCCESS`, { format, exitCode: 2 }); return
+      }
+    }
+    if (SCRIPT_FILE_TYPES.has(fileType)) {
+      const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
+      if (hasConfig === false || hasConfig === 0) {
+        error("NO_SCHEDULE_CONFIG", "Task schedule configuration has not been saved. Use 'cz-cli task save-cron' before deploying.", { format, exitCode: 2 }); return
+      }
+    }
+    if (!argv.yes) {
+      // Show cron so user can confirm before schedule takes effect
+      const configResp = await getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId })
+      const configData = (configResp.data && typeof configResp.data === "object" ? configResp.data : {}) as Record<string, unknown>
+      const cron = configData.cronExpress ?? (configData as any).taskConfigurationDetail?.cronExpress ?? "(not set)"
+      const ok = await confirm(`Publish task ${fileId}? Cron: ${cron}\nSchedule takes effect immediately after deploy. Confirm?`)
+      if (!ok) {
+        success(
+          {
+            message: "Cancelled by user. No online action was executed.",
+            action: "task.online",
+            executed: false,
+          },
+          { format },
+        )
+        return
+      }
+    }
+    await ensureTaskPreCheck(sc, [fileId], format)
+    const resp = await submitTask(sc, {
+      commitMsg: "Published via cz-cli",
+      dataFileId: fileId,
+      projectId: sc.projectId,
+      updatedBy: String(sc.userId),
+    })
+    logOperation("task online", { ok: true })
+    success({ data: resp.data, status: "online", studio_url: studioUrl(sc, fileId) }, { format })
+  } catch (err) {
+    reportTaskError(err, format)
+  }
+}
+
+
 
 function formatIsoStartOfDay(value: string | undefined | null): string {
   if (!value) return new Date().toISOString().slice(0, 10) + "T00:00:00.000Z"
@@ -145,7 +379,7 @@ function uiOnlyNextStep(fileType: number, name: string, url: string): string {
     return `Task '${name}' created (offline sync shell). Configure source/target/mapping in the CLI: cz-cli task integration setup ${name} --sync-type single|multi|whole_db --source-datasource ... --sink-datasource ... (run 'cz-cli task integration setup --help' for all options). Or open Studio: ${url}`
   }
   if (fileType === StudioFileType.MultipleRISync) {
-    return `Task '${name}' created (realtime multi-table sync shell). Configure it in one step with: cz-cli task create-realtime-sync, or configure this task with: cz-cli task save-realtime-sync ${name} --source ... --target ... Or open Studio: ${url}`
+    return `Task '${name}' created (realtime multi-table sync shell). Configure it with: cz-cli task cdc mirror save ${name} --file mirror.json or cz-cli task cdc merge save ${name} --file merge.json Or open Studio: ${url}`
   }
   if (fileType === StudioFileType.RealTimeDI) {
     return `Task '${name}' created (realtime sync shell). Configure a Kafka/AutoMQ → Lakehouse stream in the CLI: cz-cli task create-stream-sync. Or open Studio: ${url}`
@@ -248,101 +482,6 @@ async function pMap<T, R>(items: T[], fn: (item: T) => Promise<R>, concurrency: 
 }
 
 // CDC prerequisite check helper — returns { ok, message } without throwing
-async function checkCdcPrereqs(
-  sc: StudioConfig,
-  ds: { id: number; name: string; dsType: number },
-  sourceArg: string,
-): Promise<{ ok: boolean; message: string }> {
-  const MYSQL_LIKE = new Set([5, 17, 18, 19, 39])
-  const PG_LIKE    = new Set([7, 22, 40, 46, 48])
-  const SS_LIKE    = new Set([8])
-  const DM_LIKE    = new Set([26])
-
-  const dsType = ds.dsType
-
-  if (MYSQL_LIKE.has(dsType)) {
-    const r = await studioRequest(sc, "/ide-authority/v1/projectDataSources/getSampleData", {
-      id: ds.id, nameSpace: "performance_schema", dataObjectName: "global_variables",
-      options: { dsType, where: "VARIABLE_NAME IN ('log_bin','binlog_format','binlog_row_image')" },
-    }).catch(() => null)
-    const data = (r as { data?: { fieldNames?: string[]; rows?: unknown[][] } } | null)?.data
-    const nameIdx = data?.fieldNames?.findIndex(f => f.toUpperCase() === "VARIABLE_NAME") ?? 0
-    const valIdx  = data?.fieldNames?.findIndex(f => f.toUpperCase() === "VARIABLE_VALUE") ?? 1
-    const varMap: Record<string, string> = {}
-    for (const row of data?.rows ?? []) {
-      varMap[String((row as unknown[])[nameIdx] ?? "").toLowerCase()] = String((row as unknown[])[valIdx] ?? "")
-    }
-    const failed: string[] = []
-    if ((varMap["log_bin"] ?? "").toUpperCase() !== "ON") failed.push("log_bin must be ON (add log_bin=ON to my.cnf and restart)")
-    if ((varMap["binlog_format"] ?? "").toUpperCase() !== "ROW") failed.push("SET GLOBAL binlog_format = 'ROW'")
-    if ((varMap["binlog_row_image"] ?? "").toUpperCase() !== "FULL") failed.push("SET GLOBAL binlog_row_image = 'FULL'")
-    if (failed.length > 0) return { ok: false, message: `MySQL CDC prerequisites not met for '${ds.name}':\n${failed.join("\n")}\n\nRun 'cz-cli datasource check-cdc ${sourceArg}' for details. Use --skip-check to bypass.` }
-    return { ok: true, message: "" }
-  }
-
-  if (PG_LIKE.has(dsType)) {
-    const walR = await studioRequest(sc, "/ide-authority/v1/projectDataSources/getSampleData", {
-      id: ds.id, nameSpace: "pg_catalog", dataObjectName: "pg_settings",
-      options: { dsType, where: "name = 'wal_level'" },
-    }).catch(() => null)
-    const walData = (walR as { data?: { fieldNames?: string[]; rows?: unknown[][] } } | null)?.data
-    const si = walData?.fieldNames?.findIndex(f => f.toLowerCase() === "setting") ?? 1
-    const walLevel = walData?.rows?.[0] ? String((walData.rows[0] as unknown[])[si]) : ""
-    const slotR = await listPgSlots(sc, [ds.id]).catch(() => null)
-    const slots = slotR?.data?.find(s => s.datasourceId === ds.id)?.pipelineSlotMetaVos ?? []
-    const failed: string[] = []
-    if (walLevel !== "logical") failed.push(`wal_level must be 'logical' (current: '${walLevel || "unknown"}') — set in postgresql.conf and restart`)
-    if (slots.length === 0) failed.push("No replication slot found — run: SELECT pg_create_logical_replication_slot('slot_name', 'pgoutput')")
-    if (failed.length > 0) return { ok: false, message: `PostgreSQL CDC prerequisites not met for '${ds.name}':\n${failed.join("\n")}\n\nRun 'cz-cli datasource check-cdc ${sourceArg}' for details. Use --skip-check to bypass.` }
-    return { ok: true, message: "" }
-  }
-
-  // SQL Server — not tested, based on standard SQL Server CDC docs
-  if (SS_LIKE.has(dsType)) {
-    const dbR = await studioRequest(sc, "/ide-authority/v1/projectDataSources/getSampleData", {
-      id: ds.id, nameSpace: "master", dataObjectName: "sys.databases",
-      options: { dsType, where: "name = DB_NAME()" },
-    }).catch(() => null)
-    const dbData = (dbR as { data?: { fieldNames?: string[]; rows?: unknown[][] } } | null)?.data
-    const cdcIdx = dbData?.fieldNames?.findIndex(f => f.toLowerCase() === "is_cdc_enabled") ?? -1
-    const isCdcEnabled = cdcIdx >= 0 && dbData?.rows?.[0]
-      ? String((dbData.rows[0] as unknown[])[cdcIdx]) === "1"
-      : false
-    const agentR = await studioRequest(sc, "/ide-authority/v1/projectDataSources/getSampleData", {
-      id: ds.id, nameSpace: "master", dataObjectName: "sys.dm_server_services",
-      options: { dsType, where: "servicename LIKE 'SQL Server Agent%'" },
-    }).catch(() => null)
-    const agentData = (agentR as { data?: { fieldNames?: string[]; rows?: unknown[][] } } | null)?.data
-    const stIdx = agentData?.fieldNames?.findIndex(f => f.toLowerCase() === "status_desc") ?? -1
-    const agentStatus = stIdx >= 0 && agentData?.rows?.[0] ? String((agentData.rows[0] as unknown[])[stIdx]) : "UNKNOWN"
-    const failed: string[] = []
-    if (!isCdcEnabled) failed.push("Enable CDC: EXEC sys.sp_cdc_enable_db")
-    if (agentStatus.toLowerCase() !== "running") failed.push(`SQL Server Agent must be Running (current: ${agentStatus}) — start the service`)
-    if (failed.length > 0) return { ok: false, message: `SQL Server CDC prerequisites not met for '${ds.name}':\n${failed.join("\n")}\n\nRun 'cz-cli datasource check-cdc ${sourceArg}' for details. Use --skip-check to bypass.` }
-    return { ok: true, message: "" }
-  }
-
-  // DM (Dameng) — not tested, based on standard DM CDC docs
-  if (DM_LIKE.has(dsType)) {
-    const dbR = await studioRequest(sc, "/ide-authority/v1/projectDataSources/getSampleData", {
-      id: ds.id, nameSpace: "SYS", dataObjectName: "V$DATABASE",
-      options: { dsType },
-    }).catch(() => null)
-    const dbData = (dbR as { data?: { fieldNames?: string[]; rows?: unknown[][] } } | null)?.data
-    const archIdx = dbData?.fieldNames?.findIndex(f => f.toUpperCase() === "ARCH_MODE") ?? -1
-    const archMode = archIdx >= 0 && dbData?.rows?.[0] ? String((dbData.rows[0] as unknown[])[archIdx]) : "UNKNOWN"
-    const suppIdx = dbData?.fieldNames?.findIndex(f => f.toUpperCase() === "SUPPLEMENTAL_LOG_DATA_MIN") ?? -1
-    const suppLog = suppIdx >= 0 && dbData?.rows?.[0] ? String((dbData.rows[0] as unknown[])[suppIdx]) : "UNKNOWN"
-    const failed: string[] = []
-    if (archMode !== "1") failed.push(`ARCH_MODE must be 1 (current: ${archMode}) — ALTER DATABASE MOUNT; ALTER DATABASE ARCHIVELOG; ALTER DATABASE OPEN;`)
-    if (suppLog.toUpperCase() !== "YES") failed.push(`Supplemental logging must be enabled (current: ${suppLog}) — ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;`)
-    if (failed.length > 0) return { ok: false, message: `DM CDC prerequisites not met for '${ds.name}':\n${failed.join("\n")}\n\nRun 'cz-cli datasource check-cdc ${sourceArg}' for details. Use --skip-check to bypass.` }
-    return { ok: true, message: "" }
-  }
-
-  return { ok: true, message: "" } // other types: no check needed
-}
-
 async function autoResolveLakehouseDs(sc: StudioConfig): Promise<{ id: number; name: string } | null> {
   const resp = await studioRequest<{ list?: unknown[] }>(sc, "/ide-authority/v1/projectDataSources/list", {
     current: 1, pageSize: 50, status: 1, pageIndex: 1, dsType: 1, projectName: sc.workspaceName,
@@ -431,147 +570,6 @@ async function waitForFlowSubmit(sc: StudioConfig, submitTraceId: string, format
   return undefined
 }
 
-// CDC pipeline lifecycle. The CDC operation functions (offlineCdcTask, start/stop/
-// resync/pause/recoverCdcTables, listRealtimeTasks, listPipelineTables) are imported
-// from @clickzetta/sdk — matches origin/main (they were briefly inlined here while the
-// a2 SDK snapshot lagged; restored to the SDK once it was synced forward).
-const MULTI_REALTIME_FILE_TYPE = 281
-
-async function resolveCdcPipelineId(sc: StudioConfig, task: string, format: string | undefined): Promise<number> {
-  const fileId = await resolveTaskId(sc, task, format ?? "json")
-  const detail = await getTaskDetail(sc, fileId)
-  const data = detail.data as Record<string, unknown> | undefined
-  const detObj = (typeof data?.taskDetail === "object" && data?.taskDetail !== null ? data.taskDetail : data) as Record<string, unknown> | undefined
-  const fileType = Number(detObj?.fileType ?? data?.fileType ?? 0)
-  if (fileType !== MULTI_REALTIME_FILE_TYPE) {
-    handledError(
-      "NOT_A_CDC_PIPELINE",
-      `Task ${fileId} is not a multi-table CDC pipeline (fileType=${fileType}, expected 281 MULTI_REALTIME). ` +
-        `'task cdc' commands only apply to multi-table CDC pipelines created via 'cz-cli task create-realtime-sync'. ` +
-        `Single-table Kafka streaming tasks (fileType 14) use 'task start' / 'task stop'.`,
-      { format },
-    )
-  }
-  return fileId
-}
-
-function registerCdcCommands(cdcYargs: Argv<GlobalArgs>): Argv<GlobalArgs> {
-  const tableOp = (
-    apiFn: (sc: StudioConfig, pipelineId: number, tableIds: (number | string)[], workspace: string) => Promise<{ data: unknown }>,
-    action: string,
-  ) => async (argv: Record<string, unknown>) => {
-    const format = (argv.format as string | undefined) ?? "json"
-    try {
-      const sc = await ctx(argv)
-      const ids = String(argv["table-ids"] ?? "").split(",").map((s) => s.trim()).filter(Boolean)
-      if (!ids.length) {
-        error("INVALID_ARGUMENTS", "--table-ids is required (comma-separated pipeline table ids). List them with: cz-cli task cdc tables <task>", { format, exitCode: 2 })
-        return
-      }
-      const fileId = await resolveCdcPipelineId(sc, argv.task as string, format)
-      const resp = await apiFn(sc, fileId, ids, sc.workspaceName)
-      logOperation(`task cdc ${action}`, { ok: true })
-      success({ task_id: fileId, action, table_ids: ids, result: resp.data }, {
-        format,
-        aiMessage: `CDC pipeline table ${action} triggered for task ${fileId} (tables=${ids.join(",")}). Check status with: cz-cli task cdc tables ${fileId}`,
-      })
-    } catch (err) {
-      reportTaskError(err, format)
-    }
-  }
-
-  const tableOpBuilder = (y: Argv<GlobalArgs>) =>
-    y
-      .positional("task", { type: "string", demandOption: true, describe: "Multi-table CDC pipeline task name or ID (fileType 281)" })
-      .option("table-ids", { type: "string", demandOption: true, describe: "Comma-separated pipeline table ids (from 'task cdc tables <task>')" })
-
-  const cdcGroup = cdcYargs
-    .command(
-      "list",
-      "List multi-table CDC pipeline tasks (MULTI_REALTIME, fileType 281)",
-      (y) =>
-        y
-          .option("name", { type: "string", describe: "Filter by task name (substring)" })
-          .option("status", { type: "number", describe: "Filter by task status code" })
-          .option("page", { type: "number", default: 1, describe: "Page index (default: 1)" })
-          .option("page-size", { type: "number", default: 20, describe: "Page size (default: 20)" }),
-      async (argv) => {
-        const format = argv.format
-        try {
-          const sc = await ctx(argv)
-          const resp = await listRealtimeTasks(sc, {
-            projectId: sc.projectId,
-            taskNameLike: argv.name as string | undefined,
-            taskStatus: argv.status as number | undefined,
-            page: argv.page as number,
-            pageSize: argv["page-size"] as number,
-          })
-          logOperation("task cdc list", { ok: true })
-          success({ tasks: resp.data }, { format, rowsKey: "tasks" })
-        } catch (err) {
-          reportTaskError(err, format)
-        }
-      },
-    )
-    .command(
-      "tables <task>",
-      "List the tables inside a multi-table CDC pipeline (returns table ids for per-table ops)",
-      (y) =>
-        y
-          .positional("task", { type: "string", demandOption: true, describe: "Multi-table CDC pipeline task name or ID (fileType 281)" })
-          .option("table", { type: "string", describe: "Filter by table name" })
-          .option("schema", { type: "string", describe: "Filter by schema name" })
-          .option("page", { type: "number", default: 1, describe: "Page index (default: 1)" })
-          .option("page-size", { type: "number", default: 50, describe: "Page size (default: 50)" }),
-      async (argv) => {
-        const format = argv.format
-        try {
-          const sc = await ctx(argv)
-          const fileId = await resolveCdcPipelineId(sc, argv.task as string, format)
-          const resp = await listPipelineTables(sc, {
-            fileId,
-            table: argv.table as string | undefined,
-            schema: argv.schema as string | undefined,
-            page: argv.page as number,
-            pageSize: argv["page-size"] as number,
-          })
-          logOperation("task cdc tables", { ok: true })
-          success({ task_id: fileId, tables: resp.data }, { format, rowsKey: "tables" })
-        } catch (err) {
-          reportTaskError(err, format)
-        }
-      },
-    )
-    .command(
-      "offline <task>",
-      "Take a multi-table CDC pipeline offline (back to draft, offlines table mappings)",
-      (y) => y.positional("task", { type: "string", demandOption: true, describe: "Multi-table CDC pipeline task name or ID (fileType 281)" }),
-      async (argv) => {
-        const format = argv.format
-        try {
-          const sc = await ctx(argv)
-          const fileId = await resolveCdcPipelineId(sc, argv.task as string, format)
-          const resp = await offlineCdcTask(sc, fileId, String(sc.userId))
-          logOperation("task cdc offline", { ok: true })
-          success({ task_id: fileId, action: "offline", result: resp.data }, {
-            format,
-            aiMessage: `CDC pipeline ${fileId} taken offline (back to draft).`,
-          })
-        } catch (err) {
-          reportTaskError(err, format)
-        }
-      },
-    )
-    .command("start-table <task>", "Start incremental sync for specific CDC pipeline tables", tableOpBuilder, tableOp(startCdcTables, "start-table"))
-    .command("stop-table <task>", "Stop incremental sync for specific CDC pipeline tables", tableOpBuilder, tableOp(stopCdcTables, "stop-table"))
-    .command("resync-table <task>", "Re-sync (re-snapshot) specific CDC pipeline tables", tableOpBuilder, tableOp(resyncCdcTables, "resync-table"))
-    .command("pause-table <task>", "Pause incremental sync for specific CDC pipeline tables", tableOpBuilder, tableOp(pauseCdcTables, "pause-table"))
-    .command("recover-table <task>", "Recover (resume) incremental sync for specific CDC pipeline tables", tableOpBuilder, tableOp(recoverCdcTables, "recover-table"))
-  // Wrap in commandGroup so a bare `cz-cli task cdc` renders help instead of
-  // USAGE_ERROR. See subcommand-help.ts.
-  return commandGroup(cdcGroup, "task cdc")
-}
-// ── end CDC ──────────────────────────────────────────────────────────────────
 
 function parseDependencyTasks(raw: string, format: string | undefined, projectId: number): Record<string, unknown>[] {
   const cleaned = raw.replace(/^'|'$/g, "")
@@ -1466,7 +1464,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             const logic = parseMergeEnum(argv.logic, MERGE_LOGICS, "logic", format)
             const finalStatus = parseMergeEnum(argv["final-status"], MERGE_FINAL_STATUSES, "final status", format)
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             const [taskDetailResp, oldResp] = await Promise.all([
               getTaskDetail(sc, fileId),
               getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId }),
@@ -1581,169 +1579,6 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               dependencies: dependencies.map((dependency) => dependency.config),
               studio_url: studioUrl(sc, fileId),
             }, { format, aiMessage: `MERGE task saved. SKIPPED status only matches skipped if/condition upstream tasks. Deploy when ready: cz-cli task deploy ${fileId} -y` })
-          } catch (err) {
-            reportTaskError(err, format)
-          }
-        },
-      )
-      .command(
-        "create-realtime-sync <name>",
-        "Create a multi-table realtime CDC sync task (MULTI_REALTIME) — one step: prereq check + create + configure",
-        (y) =>
-          y
-            .positional("name", { type: "string", demandOption: true, describe: "Task name" })
-            .option("folder", { type: "string", demandOption: true, describe: "Folder ID or name" })
-            .option("source", { type: "string", demandOption: true, describe: "Source datasource name or ID" })
-            .option("database", { type: "string", demandOption: true, describe: "Source database/schema to sync" })
-            .option("tables", { type: "string", describe: "Comma-separated table names. Omit for whole-database mirror." })
-            .option("target", { type: "string", describe: "Target Lakehouse datasource name or ID (auto-resolves if omitted)" })
-            .option("vc", { type: "string", describe: "Virtual cluster name for CDC execution" })
-            .option("slot-name", { type: "string", describe: "PostgreSQL replication slot name (auto-detected if omitted)" })
-            .option("logic-plugin", { type: "string", default: "pgoutput", describe: "PostgreSQL logical replication plugin (default: pgoutput)" })
-            .option("pipeline-type", {
-              type: "number", default: 3,
-              describe: "1=multi-table mirror (specific tables), 2=multi-table merge, 3=whole-database mirror (default)",
-            })
-            .option("sync-mode", {
-              type: "number", default: 1,
-              describe: "1=full+incremental (default), 2=incremental only",
-            })
-            .option("skip-check", { type: "boolean", default: false, describe: "Skip CDC prerequisite check" })
-            .option("description", { type: "string", describe: "Task description" }),
-        async (argv) => {
-          const format = argv.format
-          try {
-            const sc = await ctx(argv)
-
-            // Step 1: resolve source datasource
-            const sourceDs = await resolveDatasource(sc, String(argv.source))
-            if (!sourceDs.dsType) {
-              error("INVALID_ARGUMENTS", `Cannot determine dsType for source datasource '${argv.source}'.`, { format, exitCode: 2 }); return
-            }
-
-            // Validate source dsType is supported for CDC multi-table sync
-            const CDC_SUPPORTED_TYPES = new Set([5, 7, 8, 17, 18, 19, 21, 22, 25, 26, 39, 40, 46, 48])
-            // Note: Oracle (25) is listed in DS_TYPE_MAP but NOT supported for CDC — checkCdcPrereqs will reject it
-            const CDC_SUPPORTED_MYSQL = "MySQL/TiDB/MariaDB (5,17,18,19,39)"
-            const CDC_SUPPORTED_PG    = "PostgreSQL/Greenplum (7,22,40,46,48)"
-            const CDC_SUPPORTED_SS    = "SQL Server (8)"
-            const CDC_SUPPORTED_DM    = "DM (26)"
-            if (!CDC_SUPPORTED_TYPES.has(sourceDs.dsType)) {
-              error("UNSUPPORTED_DATASOURCE", `Datasource '${argv.source}' (dsType=${sourceDs.dsType}) is not supported for CDC multi-table sync. Supported: ${CDC_SUPPORTED_MYSQL}, ${CDC_SUPPORTED_PG}, ${CDC_SUPPORTED_SS}, ${CDC_SUPPORTED_DM}.`, { format, exitCode: 2 }); return
-            }
-
-            // Step 2: CDC prerequisite check (before creating anything)
-            if (!(argv["skip-check"] as boolean)) {
-              const check = await checkCdcPrereqs(sc, sourceDs as { id: number; name: string; dsType: number }, String(argv.source))
-              if (!check.ok) { error("CDC_PREREQ_FAILED", check.message, { format, exitCode: 2 }); return }
-            }
-
-            // Step 3: resolve folder
-            const folderRaw = (argv.folder as string).trim()
-            const folderId = /^\d+$/.test(folderRaw)
-              ? parseInt(folderRaw, 10)
-              : await resolveFolderIdByName(sc, folderRaw, format)
-
-            // Step 4: check duplicate name
-            const existing = await listTasks(sc, { projectId: sc.projectId, page: 1, pageSize: 50, folderId, fileName: argv.name as string })
-            const existingData = (existing.data && typeof existing.data === "object" ? existing.data : {}) as Record<string, unknown>
-            const existingList = Array.isArray(existingData.list) ? existingData.list as Record<string, unknown>[] : []
-            if (existingList.find(t => String(t.dataFileName ?? t.fileName ?? "") === argv.name)) {
-              error("DUPLICATE_TASK", `Task '${argv.name}' already exists in this folder.`, { format, exitCode: 2 }); return
-            }
-
-            // Step 5: create task
-            const created = await createTask(sc, {
-              fileType: String(StudioFileType.MultipleRISync),
-              createdBy: String(sc.userId),
-              projectId: sc.projectId,
-              dataFileName: argv.name as string,
-              fileDescription: argv.description as string | undefined,
-              dataFolderId: folderId,
-              workspaceName: sc.workspaceName,
-            })
-            const fileId = Number(created.data)
-
-            // Step 6: resolve target datasource (Lakehouse only)
-            let targetDsId: number
-            let targetDsType = 1
-            if (argv.target) {
-              const targetDs = await resolveDatasource(sc, String(argv.target))
-              if ((targetDs.dsType ?? 1) !== 1) {
-                error("INVALID_ARGUMENTS", `CDC multi-table sync only supports Lakehouse as target. '${targetDs.name}' is not a Lakehouse datasource.`, { format, exitCode: 2 }); return
-              }
-              targetDsId = targetDs.id
-              targetDsType = 1
-            } else {
-              const lhDs = await autoResolveLakehouseDs(sc)
-              if (!lhDs) {
-                error("DATASOURCE_NOT_FOUND", "No Lakehouse datasource found. Please specify --target.", { format, exitCode: 2 }); return
-              }
-              targetDsId = lhDs.id
-            }
-
-            // Step 7: resolve PG slot
-            const PG_LIKE = new Set([7, 22, 40, 46, 48])
-            const isPg = PG_LIKE.has(sourceDs.dsType)
-            let slotName = argv["slot-name"] as string | undefined
-            const logicPlugin = (argv["logic-plugin"] as string | undefined) ?? "pgoutput"
-            if (isPg && !slotName) {
-              const slotResp = await listPgSlots(sc, [sourceDs.id]).catch(() => null)
-              const slots = slotResp?.data?.find(s => s.datasourceId === sourceDs.id)?.pipelineSlotMetaVos ?? []
-              if (slots.length > 0) slotName = slots[0].slotName
-            }
-
-            // Step 8: save CDC config
-            const tablesArg = argv.tables as string | undefined
-            const pipelineType = argv["pipeline-type"] as number
-            const syncObjectList = tablesArg
-              ? tablesArg.split(",").map(t => ({ schemaName: argv.database as string, tableName: t.trim() }))
-              : [{ schemaName: argv.database as string }]
-            const effectivePipelineType = tablesArg && pipelineType === 3 ? 1 : pipelineType
-
-            await saveCdcTask(sc, {
-              dataFileId: fileId,
-              projectId: sc.projectId,
-              pipelineType: effectivePipelineType,
-              syncMode: argv["sync-mode"] as number,
-              sourceDatasourceList: [{
-                datasourceId: sourceDs.id,
-                datasourceType: sourceDs.dsType,
-                ...(isPg && slotName && { slotName, logicPlugin }),
-              }],
-              syncObjectList,
-              targetDatasource: { datasourceId: targetDsId, datasourceType: targetDsType },
-            })
-
-            // Step 9: save VC config
-            const vcName = argv.vc as string | undefined
-            if (vcName) {
-              const resolvedVcId = await resolveVclusterId(sc, vcName).catch(() => undefined)
-              await saveTaskConfig(sc, {
-                dataFileId: fileId,
-                projectId: sc.projectId,
-                updateBy: String(sc.userId),
-                instanceName: sc.instanceName,
-                etlVcCode: vcName,
-                ...(resolvedVcId != null && { etlVcId: resolvedVcId }),
-                activeStartTime: new Date().toISOString().slice(0, 10) + "T00:00:00.000Z",
-                activeEndTime: "2099-01-01T00:00:00.000Z",
-              }).catch(() => null)
-            }
-
-            logOperation("task create-realtime-sync", { ok: true })
-            success({
-              task_id: fileId,
-              task_name: argv.name,
-              pipeline_type: effectivePipelineType === 1 ? "multi-table mirror" : effectivePipelineType === 2 ? "multi-table merge" : "whole-database mirror",
-              source: { datasource: sourceDs.name, database: argv.database, tables: tablesArg ?? "all", ...(isPg && slotName && { slot: slotName }) },
-              target: { datasource_id: targetDsId },
-              sync_mode: argv["sync-mode"] === 1 ? "full+incremental" : "incremental only",
-              studio_url: studioUrl(sc, fileId),
-            }, {
-              format,
-              aiMessage: `MULTI_REALTIME CDC task created and fully configured in one step (id=${fileId}). Do NOT run save-realtime-sync separately. Next: deploy with 'cz-cli task deploy ${fileId} -y', then start with 'cz-cli task start ${fileId}'.`,
-            })
           } catch (err) {
             reportTaskError(err, format)
           }
@@ -1962,7 +1797,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
       )
       .command(
         "create-setup <name>",
-        "One-step: create + save-content + save-cron + save-config. Equivalent to running create, save-content, save-cron, and save-config separately. For CDC/realtime tasks use 'create-realtime-sync' instead.",
+        "One-step: create + save-content + save-cron + save-config. Equivalent to running create, save-content, save-cron, and save-config separately. For CDC/realtime tasks use 'task cdc mirror' or 'task cdc merge' instead.",
         (y) =>
           y
             .positional("name", { type: "string", demandOption: true })
@@ -2177,119 +2012,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         "status <task>",
         "Get combined draft + published/deployed status in one call. Highlights when draft changes are not published yet.",
         (y) => y.positional("task", { type: "string", demandOption: true }),
-        async (argv) => {
-          const format = argv.format
-          try {
-            const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
-
-            // Parallel: draft detail + config + deployed schedule detail
-            // Pre-fetch getDetail to know fileType before deciding whether to call CDC run status
-            const detail = await getTaskDetail(sc, fileId)
-            const detailData = (detail.data && typeof detail.data === "object" ? detail.data : {}) as Record<string, unknown>
-            const detailObj = (typeof detailData.taskDetail === "object" && detailData.taskDetail !== null
-              ? detailData.taskDetail : detailData) as Record<string, unknown>
-            const fileType = Number(detailObj.fileType ?? 0)
-            const isCdcType = CDC_FILE_TYPES.has(fileType)
-
-            const currentVersion = Number(detailObj.currentVersion ?? detailData.currentVersion ?? 0)
-            const [config, publishedVersionResp, scheduleResp, cdcRunResp] = await Promise.all([
-              getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId }),
-              currentVersion > 0
-                ? getTaskPublishedVersionDetail(sc, {
-                  projectId: sc.projectId,
-                  dataFileId: fileId,
-                  dataFileVersion: currentVersion,
-                }).catch(() => null)
-                : Promise.resolve(null),
-              studioRequest(sc, "/ide-admin/v1/scheduleTask/getDetail",
-                { scheduleTaskId: fileId, projectId: sc.projectId },
-                { env: "prod" },
-              ).catch(() => null),
-              isCdcType
-                ? (fileType === StudioFileType.RealTimeDI
-                  ? getCdcTaskRunStatus(sc, fileId).catch(() => null)           // REALTIME: use fileId directly
-                  : detailObj.cdcTaskId != null
-                    ? getCdcTaskRunStatus(sc, Number(detailObj.cdcTaskId)).catch(() => null)  // MULTI_REALTIME: use cdcTaskId
-                    : Promise.resolve(null))   // not yet deployed, no cdcTaskId
-                : Promise.resolve(null),
-            ])
-
-            const configData = (config.data && typeof config.data === "object" ? config.data : {}) as Record<string, unknown>
-            const scheduleConfig = convertConfigFields(extractTaskConfigDetail(configData))
-            const publishedVersionData = (publishedVersionResp?.data && typeof publishedVersionResp.data === "object"
-              ? publishedVersionResp.data
-              : null) as Record<string, unknown> | null
-            const publishedSchedule = publishedVersionData ? convertConfigFields(extractTaskConfigDetail(publishedVersionData)) : undefined
-            const needsPublish = schedulesNeedPublish(scheduleConfig, publishedSchedule)
-
-            const editState = Number(detailObj.fileFlowStatus ?? detailObj.fileStatus ?? 0)
-
-            const scheduleData = scheduleResp?.data as Record<string, unknown> | null | undefined
-
-            const cdcRunStatusNames: Record<number, string> = {
-              [StudioCdcRunStatus.Running]: "running",
-              [StudioCdcRunStatus.Stopped]: "stopped",
-            }
-            let cdcRunStatus: string | undefined
-            if (isCdcType) {
-              if (cdcRunResp) {
-                const cdcRunData = (cdcRunResp.data && typeof cdcRunResp.data === "object" ? cdcRunResp.data : {}) as Record<string, unknown>
-                const taskStatus = Number(cdcRunData.taskStatus ?? -1)
-                cdcRunStatus = (cdcRunData.taskStatusName as string | undefined)
-                  ?? cdcRunStatusNames[taskStatus]
-                  ?? (taskStatus >= 0 ? String(taskStatus) : undefined)
-              } else {
-                // API errors when task is not running — treat as stopped (if deployed)
-                const deployStatus = Number(detailObj.deployStatus ?? StudioCdcDeployStatus.NotDeployed)
-                cdcRunStatus = deployStatus >= StudioCdcDeployStatus.Deployed ? "stopped" : "not_deployed"
-              }
-            }
-
-            const cdcDeployStatusNames: Record<number, string> = {
-              [StudioCdcDeployStatus.NotDeployed]: "not_deployed",
-              [StudioCdcDeployStatus.Deployed]: "deployed",
-              [StudioCdcDeployStatus.Running]: "running",
-              [StudioCdcDeployStatus.Stopped]: "stopped",
-              [StudioCdcDeployStatus.Failed]: "failed",
-            }
-            const cdcDeployStatus = isCdcType
-              ? (cdcDeployStatusNames[Number(detailObj.deployStatus ?? StudioCdcDeployStatus.NotDeployed)] ?? String(detailObj.deployStatus ?? "unknown"))
-              : undefined
-
-            logOperation("task status", { ok: true })
-            const publishHint = fileType === StudioFileType.Flow
-              ? `Draft differs from published config. Run: cz-cli task flow submit ${argv.task}`
-              : `Draft differs from published config. Run: cz-cli task deploy ${argv.task}`
-            success({
-              task_id: fileId,
-              task_name: detailObj.dataFileName ?? detailObj.task_name,
-              edit_state: taskEditStateCliName(editState),
-              current_published_version: currentVersion > 0 ? currentVersion : undefined,
-              needs_publish: needsPublish,
-              studio_url: studioUrl(sc, fileId),
-              ...(isCdcType && {
-                cdc_status: cdcRunStatus ?? cdcDeployStatus,
-                cdc_task_id: detailObj.cdcTaskId,
-                note: "CDC/streaming task: use 'task start' to launch, 'task stop' to pause",
-              }),
-              draft: {
-                task_content: detailObj.fileContent ?? detailObj.dataFileContent,
-                cron_express: scheduleConfig.cron_express,
-                vc: scheduleConfig.etl_vc_code,
-                schema: scheduleConfig.schema_name,
-              },
-              draft_schedule: scheduleConfig,
-              published_schedule: publishedSchedule ?? "not deployed",
-              deployed: isCdcType ? (detailObj.deployStatus != null ? { cdc_deploy_status: cdcDeployStatus, cdc_task_id: detailObj.cdcTaskId } : "not deployed") : (scheduleData ?? "not deployed or not accessible"),
-            }, {
-              format,
-              aiMessage: needsPublish ? publishHint : "Draft config matches current published config.",
-            })
-          } catch (err) {
-            reportTaskError(err, format)
-          }
-        },
+        handleTaskStatus,
       )
       .command(
         ["content <task>", "get-content <task>", "detail <task>"],
@@ -2299,7 +2022,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             const [detail, config] = await Promise.all([
               getTaskDetail(sc, fileId),
               getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId }),
@@ -2367,7 +2090,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             }
             const text = argv.content ?? readFileSync(argv.file as string, "utf-8")
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             if (await isUiOnlyTask(sc, fileId)) {
               error("UI_ONLY_TASK", `This task type requires configuration via Studio UI.`, {
                 format,
@@ -2412,154 +2135,6 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
         },
       )
       .command(
-        "save-realtime-sync <task>",
-        "Configure CDC multi-table real-time sync task (MULTI_REALTIME type) with source and target datasource",
-        (y) =>
-          y
-            .positional("task", { type: "string", demandOption: true, describe: "Task name or ID (must be MULTI_REALTIME type)" })
-            .option("source", { type: "string", demandOption: true, describe: "Source datasource name or ID" })
-            .option("database", { type: "string", demandOption: true, describe: "Source database/schema to sync" })
-            .option("tables", { type: "string", describe: "Comma-separated table names to sync. Omit for whole-database mirror." })
-            .option("target", { type: "string", describe: "Target Lakehouse datasource name or ID (auto-resolves if omitted)" })
-            .option("vc", { type: "string", describe: "Virtual cluster name for CDC execution (e.g. FLINK_ON_VC)" })
-            .option("slot-name", { type: "string", describe: "PostgreSQL replication slot name (auto-detected for PG sources if omitted)" })
-            .option("logic-plugin", { type: "string", default: "pgoutput", describe: "PostgreSQL logical replication plugin (default: pgoutput)" })
-            .option("pipeline-type", {
-              type: "number", default: 3,
-              describe: "1=multi-table mirror (specific tables), 2=multi-table merge (sharding), 3=whole-database mirror (default)",
-            })
-            .option("sync-mode", {
-              type: "number", default: 1,
-              describe: "1=full+incremental (default, recommended for first run), 2=incremental only",
-            })
-            .option("skip-check", {
-              type: "boolean", default: false,
-              describe: "Skip CDC prerequisite check (binlog/WAL validation)",
-            }),
-        async (argv) => {
-          const format = argv.format
-          try {
-            const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
-
-            // Resolve source datasource
-            const sourceDs = await resolveDatasource(sc, String(argv.source))
-            if (!sourceDs.dsType) {
-              error("INVALID_ARGUMENTS", `Cannot determine dsType for source datasource '${argv.source}'. Specify a valid datasource.`, { format, exitCode: 2 }); return
-            }
-
-            // Validate source dsType is supported for CDC multi-table sync
-            const CDC_SUPPORTED_TYPES = new Set([5, 7, 8, 17, 18, 19, 21, 22, 25, 26, 39, 40, 46, 48])
-            // Note: Oracle (25) is listed in DS_TYPE_MAP but NOT supported for CDC — checkCdcPrereqs will reject it
-            const CDC_SUPPORTED_MYSQL = "MySQL/TiDB/MariaDB (5,17,18,19,39)"
-            const CDC_SUPPORTED_PG    = "PostgreSQL/Greenplum (7,22,40,46,48)"
-            const CDC_SUPPORTED_SS    = "SQL Server (8)"
-            const CDC_SUPPORTED_DM    = "DM (26)"
-            if (!CDC_SUPPORTED_TYPES.has(sourceDs.dsType)) {
-              error("UNSUPPORTED_DATASOURCE", `Datasource '${argv.source}' (dsType=${sourceDs.dsType}) is not supported for CDC multi-table sync. Supported: ${CDC_SUPPORTED_MYSQL}, ${CDC_SUPPORTED_PG}, ${CDC_SUPPORTED_SS}, ${CDC_SUPPORTED_DM}.`, { format, exitCode: 2 }); return
-            }
-
-            // CDC prerequisite check (skip with --skip-check)
-            if (!(argv["skip-check"] as boolean)) {
-              const check = await checkCdcPrereqs(sc, sourceDs as { id: number; name: string; dsType: number }, String(argv.source))
-              if (!check.ok) { error("CDC_PREREQ_FAILED", check.message, { format, exitCode: 2 }); return }
-            }
-
-            // Resolve target datasource (Lakehouse only)
-            let targetDsId: number
-            let targetDsType = 1
-            if (argv.target) {
-              const targetDs = await resolveDatasource(sc, String(argv.target))
-              if ((targetDs.dsType ?? 1) !== 1) {
-                error("INVALID_ARGUMENTS", `CDC multi-table sync only supports Lakehouse as target. '${targetDs.name}' is not a Lakehouse datasource.`, { format, exitCode: 2 }); return
-              }
-              targetDsId = targetDs.id
-              targetDsType = 1
-            } else {
-              // Auto-find Lakehouse datasource matching current workspace
-              const lhDs = await autoResolveLakehouseDs(sc)
-              if (!lhDs) {
-                error("DATASOURCE_NOT_FOUND", "No Lakehouse datasource found. Please specify --target <datasource_name>.", { format, exitCode: 2 }); return
-              }
-              targetDsId = lhDs.id
-            }
-
-            // Build sync object list
-            const tablesArg = argv.tables as string | undefined
-            const pipelineType = argv["pipeline-type"] as number
-            const syncObjectList = tablesArg
-              ? tablesArg.split(",").map((t) => ({ schemaName: argv.database as string, tableName: t.trim() }))
-              : [{ schemaName: argv.database as string }]
-
-            // If tables specified but pipeline-type is 3, auto-switch to 1
-            const effectivePipelineType = tablesArg && pipelineType === 3 ? 1 : pipelineType
-
-            // PG (dsType=7,22,40,46,48): resolve slot name
-            const PG_TYPES = new Set([7, 22, 40, 46, 48])
-            const isPg = PG_TYPES.has(sourceDs.dsType)
-            let slotName = argv["slot-name"] as string | undefined
-            const logicPlugin = (argv["logic-plugin"] as string | undefined) ?? "pgoutput"
-
-            if (isPg && !slotName) {
-              // Auto-detect: use first available inactive slot
-              const slotResp = await listPgSlots(sc, [sourceDs.id]).catch(() => null)
-              const slots = slotResp?.data?.find((s: { datasourceId: number }) => s.datasourceId === sourceDs.id)?.pipelineSlotMetaVos ?? []
-              if (slots.length > 0) {
-                slotName = slots[0].slotName
-              } else {
-                error("PG_SLOT_REQUIRED", `No replication slots found on datasource '${sourceDs.name}'. Create a slot in PostgreSQL first, then pass --slot-name <slot>.`, { format, exitCode: 2 }); return
-              }
-            }
-
-            const resp = await saveCdcTask(sc, {
-              dataFileId: fileId,
-              projectId: sc.projectId,
-              pipelineType: effectivePipelineType,
-              syncMode: argv["sync-mode"] as number,
-              sourceDatasourceList: [{
-                datasourceId: sourceDs.id,
-                datasourceType: sourceDs.dsType,
-                ...(isPg && slotName && { slotName, logicPlugin }),
-              }],
-              syncObjectList,
-              targetDatasource: { datasourceId: targetDsId, datasourceType: targetDsType },
-            })
-
-            // Save VC config if --vc specified
-            const vcName = argv.vc as string | undefined
-            if (vcName) {
-              const resolvedVcId = await resolveVclusterId(sc, vcName).catch(() => undefined)
-              await saveTaskConfig(sc, {
-                dataFileId: fileId,
-                projectId: sc.projectId,
-                updateBy: String(sc.userId),
-                instanceName: sc.instanceName,
-                etlVcCode: vcName,
-                ...(resolvedVcId != null && { etlVcId: resolvedVcId }),
-                activeStartTime: new Date().toISOString().slice(0, 10) + "T00:00:00.000Z",
-                activeEndTime: "2099-01-01T00:00:00.000Z",
-              }).catch(() => null)
-            }
-
-            logOperation("task save-realtime-sync", { ok: true })
-            success({
-              task_id: fileId,
-              pipeline_type: effectivePipelineType === 1 ? "multi-table mirror" : effectivePipelineType === 2 ? "multi-table merge" : "whole-database mirror",
-              source: { datasource: sourceDs.name, database: argv.database, tables: tablesArg ?? "all", ...(isPg && slotName && { slot: slotName, logic_plugin: logicPlugin }) },
-              target: { datasource_id: targetDsId, ds_type: targetDsType },
-              sync_mode: argv["sync-mode"] === 1 ? "full+incremental" : "incremental only",
-              studio_url: studioUrl(sc, fileId),
-              raw: resp.data,
-            }, {
-              format,
-              aiMessage: `CDC task configured. Deploy with: cz-cli task deploy ${fileId} -y, then start with: cz-cli task start ${fileId}\nNote: CDC tasks run continuously — no cron schedule needed.`,
-            })
-          } catch (err) {
-            reportTaskError(err, format)
-          }
-        },
-      )
-      .command(
         "lineage <task>",
         "Parse task output tables and schedule dependencies",
         (y) =>
@@ -2572,7 +2147,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             const [detail, config] = await Promise.all([
               getTaskDetail(sc, fileId),
               getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId }),
@@ -2684,7 +2259,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           try {
             const scheduleCreatedType = parseScheduleCreatedType(argv["schedule-created-type"], format)
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             const cronResult = convertAgentCron(argv.cron as string)
             if (!cronResult.ok || !cronResult.outputCron) {
               error("INVALID_CRON", cronResult.error ?? "Invalid cron expression", { format, exitCode: 2 })
@@ -2790,7 +2365,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               return
             }
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             // Fetch existing config
             const oldResp = await getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId })
             const oldData = (oldResp.data && typeof oldResp.data === "object" ? oldResp.data : {}) as Record<string, unknown>
@@ -2900,7 +2475,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             const configResp = await getTaskConfigDetail(sc, {
               projectId: sc.projectId,
               workspaceId: sc.workspaceId,
@@ -2938,125 +2513,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .positional("task", { type: "string", demandOption: true })
             .version(false)
             .option("yes", { alias: "y", type: "boolean", default: false, describe: "Skip confirmation" }),
-        async (argv) => {
-          const format = argv.format
-          try {
-            const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
-            const detail = await getTaskDetail(sc, fileId)
-            const taskDetailData = detail.data as Record<string, unknown> | undefined
-            const taskDetailInner = (typeof taskDetailData?.taskDetail === "object" && taskDetailData?.taskDetail !== null
-              ? taskDetailData.taskDetail : taskDetailData) as Record<string, unknown> | undefined
-            const fileType = Number(
-              taskDetailInner?.fileType ?? taskDetailInner?.file_type ?? 0,
-            )
-            if (fileType === StudioFileType.Flow) {
-              error(
-                "TASK_ERROR",
-                "Flow tasks cannot be published with task online. Use: cz-cli task flow submit <task>",
-                { format },
-              )
-              return
-            }
-            if (UI_ONLY_SYNC_FILE_TYPES.has(fileType)) {
-              const syncTypeName: Record<number, string> = {
-                [StudioFileType.DataIntegration]: "INTEGRATION (single-table sync)",
-                [StudioFileType.RealTimeDI]: "REALTIME (single-table CDC)",
-                [StudioFileType.ContinuousJob]: "STREAMING",
-                [StudioFileType.FullIncrementalSync]: "FULL_INCREMENTAL",
-                [StudioFileType.MultipleRISync]: "MULTI_REALTIME (multi-table CDC)",
-                [StudioFileType.MultipleDISync]: "MULTI_DI (multi-table offline sync)",
-              }
-              const typeName = syncTypeName[fileType] ?? `type=${fileType}`
-              if (fileType === StudioFileType.MultipleRISync || fileType === StudioFileType.MultipleDISync) {
-                const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
-                if (!hasConfig) {
-                  const cmd = fileType === StudioFileType.MultipleRISync
-                    ? `cz-cli task save-realtime-sync ${fileId} --source <ds> --database <db>`
-                    : `cz-cli task integration setup ${fileId} --sync-type multi --source-datasource <ds> --source-schema <db> --source-tables <t1,t2> --sink-datasource <lh_ds>`
-                  error("NO_SYNC_CONFIG", `${syncTypeName[fileType]} task not configured. Run '${cmd}' first.`, { format, exitCode: 2 }); return
-                }
-              } else if (fileType === StudioFileType.DataIntegration) {
-                // INTEGRATION: check both fileContent (field mapping) and hasConfig (schedule)
-                const content = String(taskDetailInner?.fileContent ?? taskDetailData?.fileContent ?? "").trim()
-                // A valid INTEGRATION field-mapping JSON contains at least "jobs" key.
-                // Treat empty string, "null", "{}", "[]" or very short strings as unconfigured.
-                const hasContent = content.length > 10 && content !== "null" && content !== "[]" && content !== "{}"
-                if (!hasContent) {
-                  error("NO_INTEGRATION_CONFIG",
-                    `INTEGRATION task has no field mapping configured. Run:\n` +
-                    `  cz-cli task integration setup ${fileId} --sync-type single --source-datasource <ds> --source-schema <db> --source-table <table> --sink-datasource <lh_ds>\n` +
-                    `  cz-cli task save-cron ${fileId} --cron '0 2 * * *' --vc <vc_name>`,
-                    { format, exitCode: 2 }); return
-                }
-                const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
-                if (!hasConfig) {
-                  error("NO_SCHEDULE_CONFIG",
-                    `INTEGRATION task field mapping is saved but schedule is not configured.\n` +
-                    `Run: cz-cli task save-cron ${fileId} --cron '0 2 * * *' --vc <vc_name>`,
-                    { format, exitCode: 2 }); return
-                }
-              } else if (fileType === StudioFileType.RealTimeDI) {
-                // REALTIME: use create-stream-sync which sets up source/target/schema in one step
-                const content = String(taskDetailInner?.fileContent ?? taskDetailData?.fileContent ?? "").trim()
-                // A valid INTEGRATION field-mapping JSON contains at least "jobs" key.
-                // Treat empty string, "null", "{}", "[]" or very short strings as unconfigured.
-                const hasContent = content.length > 10 && content !== "null" && content !== "[]" && content !== "{}"
-                if (!hasContent) {
-                  error("NO_SYNC_CONFIG",
-                    `REALTIME task not configured. Use 'cz-cli task create-stream-sync' to create and configure in one step, or open Studio to configure source/target manually: ${studioUrl(sc, fileId)}`,
-                    { format, exitCode: 2 }); return
-                }
-                // Warn if no schedule config
-                process.stderr.write(`Warning: REALTIME task — verifying source/target configuration before deploy. Open Studio if deploy fails: ${studioUrl(sc, fileId)}\n`)
-              } else {
-                // All other sync types require Studio UI configuration
-                process.stderr.write(`Warning: ${typeName} task — source/target/field-mapping must be configured in Studio UI before deploying. Open: ${studioUrl(sc, fileId)}\n`)
-              }
-            }
-            if (fileType === StudioFileType.Merge) {
-              const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
-              if (hasConfig === false || hasConfig === 0) {
-                error("NO_MERGE_CONFIG", `MERGE task is not configured. Run: cz-cli task save-merge ${fileId} --dependency <upstream> --status SUCCESS`, { format, exitCode: 2 }); return
-              }
-            }
-            if (SCRIPT_FILE_TYPES.has(fileType)) {
-              const hasConfig = taskDetailInner?.hasConfig ?? taskDetailData?.hasConfig
-              if (hasConfig === false || hasConfig === 0) {
-                error("NO_SCHEDULE_CONFIG", "Task schedule configuration has not been saved. Use 'cz-cli task save-cron' before deploying.", { format, exitCode: 2 }); return
-              }
-            }
-            if (!argv.yes) {
-              // Show cron so user can confirm before schedule takes effect
-              const configResp = await getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId })
-              const configData = (configResp.data && typeof configResp.data === "object" ? configResp.data : {}) as Record<string, unknown>
-              const cron = configData.cronExpress ?? (configData as any).taskConfigurationDetail?.cronExpress ?? "(not set)"
-              const ok = await confirm(`Publish task ${fileId}? Cron: ${cron}\nSchedule takes effect immediately after deploy. Confirm?`)
-              if (!ok) {
-                success(
-                  {
-                    message: "Cancelled by user. No online action was executed.",
-                    action: "task.online",
-                    executed: false,
-                  },
-                  { format },
-                )
-                return
-              }
-            }
-            await ensureTaskPreCheck(sc, [fileId], format)
-            const resp = await submitTask(sc, {
-              commitMsg: "Published via cz-cli",
-              dataFileId: fileId,
-              projectId: sc.projectId,
-              updatedBy: String(sc.userId),
-            })
-            logOperation("task online", { ok: true })
-            success({ data: resp.data, status: "online", studio_url: studioUrl(sc, fileId) }, { format })
-          } catch (err) {
-            reportTaskError(err, format)
-          }
-        },
+        handleTaskDeploy,
       )
       .command(
         "start <task>",
@@ -3100,7 +2557,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
 
             const startupMode = argv["startup-mode"] as number
             let positionConfig: import("@clickzetta/sdk").CdcStartupPositionConfig[] | undefined
@@ -3155,7 +2612,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             // REALTIME (14) uses a different stop API
             const det = await getTaskDetail(sc, fileId)
             const detData = det?.data as Record<string, unknown> | undefined
@@ -3187,7 +2644,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             if (!argv.yes) {
               const ok = await confirm(
                 `Take task ${fileId} offline? This clears ALL run instances and is IRREVERSIBLE.`,
@@ -3216,8 +2673,8 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
       )
       .command(
         "cdc",
-        "Multi-table CDC pipeline lifecycle (MULTI_REALTIME, fileType 281): list tasks/tables, offline, and per-table start/stop/resync/pause/recover. NOT for single-table Kafka streaming (fileType 14 — use task start/stop).",
-        (cdcYargs) => registerCdcCommands(cdcYargs),
+        "Configure, preview and operate MySQL/PostgreSQL CDC mirrors and merges (fileType 281).",
+        (cdcYargs) => registerCdcCommands(cdcYargs, { status: args => handleTaskStatus(args), deploy: args => handleTaskDeploy(args) }),
       )
       .command(
         "execute <task>",
@@ -3246,7 +2703,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             let content = argv.content as string | undefined
             if (argv.file) content = readFileSync(argv.file as string, "utf-8")
             // Build params from --param flags
@@ -3474,7 +2931,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 const resp = await getFlowDag(sc, fileId)
                 logOperation("task flow dag", { ok: true })
                 success(resp.data, { format })
@@ -3498,7 +2955,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 let depNodeId: number | undefined
                 if (argv.dependency) {
                   depNodeId = await resolveNodeId(sc, fileId, argv.dependency as string, format)
@@ -3533,7 +2990,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 if (!argv["node-id"] && !argv.name) { error("INVALID_ARGUMENTS", "Provide --node-id or --name.", { format, exitCode: 2 }); return }
                 const nodeId = await resolveNodeArg(sc, fileId, argv["node-id"] ?? argv.name, format)
                 const resp = await removeFlowNode(sc, {
@@ -3560,7 +3017,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 const upstreamNodeId = await resolveNodeId(sc, fileId, argv.upstream as string, format)
                 const downstreamNodeId = await resolveNodeId(sc, fileId, argv.downstream as string, format)
                 const branchName = argv.branch as string | undefined
@@ -3700,7 +3157,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 const upstreamNodeId = await resolveNodeId(sc, fileId, argv.upstream as string, format)
                 const downstreamNodeId = await resolveNodeId(sc, fileId, argv.downstream as string, format)
                 // Find the dep id from DAG
@@ -3736,7 +3193,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 if (!argv["node-id"] && !argv.name) { error("INVALID_ARGUMENTS", "Provide --node-id or --name.", { format, exitCode: 2 }); return }
                 const nodeId = await resolveNodeArg(sc, fileId, argv["node-id"] ?? argv.name, format)
                 const resp = await getFlowNodeDetail(sc, fileId, nodeId)
@@ -3765,7 +3222,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 if (!argv["node-id"] && !argv.name) { error("INVALID_ARGUMENTS", "Provide --node-id or --name.", { format, exitCode: 2 }); return }
                 const nodeId = await resolveNodeArg(sc, fileId, argv["node-id"] ?? argv.name, format)
                 // Require content or params
@@ -3858,7 +3315,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               try {
                 const scheduleCreatedType = parseScheduleCreatedType(argv["schedule-created-type"], format)
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 if (!argv["node-id"] && !argv.name) { error("INVALID_ARGUMENTS", "Provide --node-id or --name.", { format, exitCode: 2 }); return }
                 const nodeId = await resolveNodeArg(sc, fileId, argv["node-id"] ?? argv.name, format)
                 const [flowDetail, nodeDetail, nodeConfig] = await Promise.all([
@@ -3924,7 +3381,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 const oldResp = await getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId })
                 const oldData = (oldResp.data && typeof oldResp.data === "object" ? oldResp.data : {}) as Record<string, unknown>
                 const vc = await resolveScheduleVc(sc, argv, oldData)
@@ -4059,7 +3516,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const format = argv.format
               try {
                 const sc = await ctx(argv)
-                const fileId = await resolveTaskId(sc, argv.task as string, format)
+                const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
                 const resp = await listFlowInstances(sc, {
                   flowId: fileId,
                   flowInstanceId: argv.run_id as number | undefined,
@@ -4140,7 +3597,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
 
             // Pre-check: FLOW tasks (type=500 internal, actual fileType=500 from API) don't create
             // scheduleTask entries — the API throws IDE-SYSTEM_EXCEPTION instead of returning empty.
@@ -4193,7 +3650,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           try {
             const sc = await ctx(argv)
-            const fileId = await resolveTaskId(sc, argv.task as string, format)
+            const fileId = await resolveTaskId(sc, argv.task as string, format ?? "json")
             const resp = await getAllDownstream(sc, fileId, sc.projectId)
             const rawItems = (Array.isArray(resp.data) ? resp.data : []) as Record<string, unknown>[]
             const items = rawItems.map((raw) => ({

@@ -3,7 +3,8 @@ import { ClickZettaApiError } from "../types/api.js"
 import type { StudioConfig } from "../types/index.js"
 
 function debugString(value: unknown): string {
-  const text = JSON.stringify(value)
+  if (value === undefined) return "undefined"
+  const text = JSON.stringify(value) ?? String(value)
   return text.length > 2000 ? `${text.slice(0, 2000)}...<truncated>` : text
 }
 
@@ -46,10 +47,12 @@ export async function studioRequest<T>(
   }
   const code = resp.code
   if (code !== 0 && code !== "0" && code !== "200" && code !== 200) {
-    throw new ClickZettaApiError(
+    const error = new ClickZettaApiError(
       String(code),
       resp.message ?? `Studio API error (code=${code})`,
     )
+    error.requestId = resp.requestId
+    throw error
   }
   return resp
 }
