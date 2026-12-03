@@ -3,7 +3,7 @@ import { OTEL_DEFAULTS } from "./otel-defaults.js"
 import { VERSION } from "./version.js"
 import { currentTraceContext } from "./trace.js"
 import { redactSql } from "./logger.js"
-import { TASK_PARAM_FLAG, TASK_PARAMS_FLAG } from "./task-param-args.js"
+import { TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAMS_FLAG } from "./task-param-args.js"
 
 /**
  * CLI flag names whose values must never be exfiltrated via telemetry.
@@ -82,7 +82,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
   "N", "all", "allow-timeout", "async", "auto-lineage", "batch", "B", "browser",
   "continue", "c", "dangerously-skip-permissions", "dimension", "dry-run", "force",
   "fork", "global", "hidden", "include-columns", "include-preview", "include-secret",
-  "index", "keep-profiles", "mine", "open", "partitioned", "persist", "raw", "refresh",
+  "index", "keep-profiles", "mask", "mine", "open", "partitioned", "persist", "raw", "refresh",
   "refresh-llm", "remove-from-llm", "rerun", "resolve", "reveal", "sanitize",
   "save-params", "show-secret", "skip-check", "skip-verify", "snapshot", "stdin",
   "summary", "sync", "thinking", "truncate", "use", "validate-only", "verbose", "wait",
@@ -137,15 +137,17 @@ export function parseTrackingArgs(rawArgs: string[]): {
       }
       continue
     }
-    const paramFlag = arg.match(TASK_PARAM_FLAG)
+    const paramFlag = arg.match(TASK_PARAM_FLAG) ?? arg.match(TASK_PARAM_TYPE_FLAG)
     if (paramFlag?.[2] === ".") {
       // Reject dotted syntax without collecting its key, value, or trailing fragments.
       for (let j = i + 1; j < rawArgs.length; j++) secretValues.add(j)
       break
     }
     if (paramFlag) {
+      // yargs nargs: 1 can consume a dash-prefixed first value for --param-type.
+      if (/^--param-?type$/i.test(arg) && rawArgs[i + 1] !== undefined) secretValues.add(i + 1)
       const malformedSpacedFlag = paramFlag[1] !== "--" && paramFlag[2] !== "="
-      // yargs consumes consecutive values for --param, even after an inline value.
+      // Mask consecutive fragments of either parameter option, including after an inline value.
       for (let j = i + 1; j < rawArgs.length; j++) {
         const value = rawArgs[j]
         const firstMalformedValue = malformedSpacedFlag && j === i + 1
@@ -179,6 +181,10 @@ export function parseTrackingArgs(rawArgs: string[]): {
     const eqIdx = arg.indexOf("=")
     if (TASK_PARAMS_FLAG.test(arg)) {
       args.params = "<redacted>"
+      continue
+    }
+    if (TASK_PARAM_TYPE_FLAG.test(arg)) {
+      args["param-type"] = "<redacted>"
       continue
     }
     const paramFlag = arg.match(TASK_PARAM_FLAG)

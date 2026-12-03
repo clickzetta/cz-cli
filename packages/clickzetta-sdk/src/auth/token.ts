@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync } from "node:crypto"
-import type { AuthToken, ConnectionConfig, Credential, TokenSource } from "../types/index.js"
+import type { AuthToken, ConnectionConfig, Credential, TokenSource, TokenStore } from "../types/index.js"
 import { loginWithPat, loginWithPassword } from "./login.js"
 import { refreshAccessToken } from "./oauth.js"
 import { toServiceUrl } from "../config/region.js"
@@ -65,6 +65,10 @@ async function fetchToken(config: ConnectionConfig): Promise<AuthToken> {
 /** OAuth errors that require re-login unless a peer has published a replacement.
  * Never retry the same rejected refresh token. */
 const REFRESH_TOKEN_DEAD = new Set(["invalid_grant", "invalid_token", "invalid_request"])
+
+/** Short bounded re-reads when an unlocked/external peer's refresh wins on the
+ *  wire slightly before writing its rotated token to disk. */
+const INVALID_GRANT_REREAD_DELAYS_MS = [0, 50, 100, 200]
 
 /** Raised when an OAuth session cannot be refreshed and there are no fallback
  *  credentials to re-login with. Carries an actionable message so callers show
@@ -156,10 +160,9 @@ async function acquireToken(config: ConnectionConfig, force: boolean, rejected?:
 
   // A profile-backed store is authoritative on every acquisition, so another
   // process can publish a replacement even while this process's access token is
-  // still marked valid. Overlapping refresh requests remain possible; the local
-  // promise only coalesces callers in this process.
+  // still marked valid.
   const current = store ? store.load() : cache.get(key)
-  if (current && !isTokenExpired(current) && (!force || (rejected !== undefined && current.token !== rejected))) {
+  if (current && canAdoptToken(current, force, rejected, undefined)) {
     cache.set(key, current)
     return current
   }
@@ -167,33 +170,47 @@ async function acquireToken(config: ConnectionConfig, force: boolean, rejected?:
     cache.delete(key)
     throw sessionExpiredError()
   }
+  let attempted: AuthToken | undefined = current
   const fetch = (async () => {
     try {
-      const token = current?.refreshToken
-        ? await refreshOrLogin(config, current, current.refreshToken)
-        : await fetchToken(config)
-      store?.save(token)
-      cache.set(key, token)
-      return token
+      return await runStoreLock(store, async () => {
+        // Double-check inside the cross-process lock: if another CLI process
+        // already rotated the single-use refresh token while we waited, adopt
+        // its persisted successor instead of submitting the spent token again.
+        const latest = store ? store.load() : current
+        if (latest && canAdoptToken(latest, force, rejected, current)) {
+          cache.set(key, latest)
+          return latest
+        }
+        if (store && !latest?.refreshToken && !hasLoginCredentials(config)) {
+          cache.delete(key)
+          throw sessionExpiredError()
+        }
+        const active = store ? latest : current
+        attempted = active
+        const token = active?.refreshToken
+          ? await refreshOrLogin(config, active, active.refreshToken)
+          : await fetchToken(config)
+        store?.save(token)
+        cache.set(key, token)
+        return token
+      })
     } catch (err) {
       if (
-        !current?.refreshToken ||
+        !attempted?.refreshToken ||
         hasLoginCredentials(config) ||
         !(err instanceof ClickZettaError) ||
         !REFRESH_TOKEN_DEAD.has(err.code ?? "")
       )
         throw err
-      // The submitted RT can be spent while a peer has already published its
-      // live successor. Adopt it once without replaying the failed refresh or
-      // writing the peer's result back over a later update.
-      const replacement = err.code === "invalid_grant" ? store?.load() : undefined
-      if (
-        !replacement ||
-        replacement.token === current?.token ||
-        replacement.token === rejected ||
-        isTokenExpired(replacement)
-      )
-        throw sessionExpiredError(err)
+      // Defense in depth for unlocked or external peers: if the submitted RT
+      // was just consumed by another client, adopt its live successor without
+      // replaying the failed refresh or overwriting a newer file state.
+      const replacement =
+        err.code === "invalid_grant"
+          ? await loadPeerReplacement(store, attempted.token, rejected)
+          : undefined
+      if (!replacement) throw sessionExpiredError(err)
       cache.set(key, replacement)
       return replacement
     }
@@ -204,6 +221,44 @@ async function acquireToken(config: ConnectionConfig, force: boolean, rejected?:
   } finally {
     if (pendingFetches.get(key) === fetch) pendingFetches.delete(key)
   }
+}
+
+function runStoreLock<T>(store: TokenStore | undefined, fn: () => Promise<T>): Promise<T> {
+  if (!store?.withLock) return fn()
+  return store.withLock(fn)
+}
+
+function canAdoptToken(
+  candidate: AuthToken,
+  force: boolean,
+  rejected: string | undefined,
+  prior: AuthToken | undefined,
+): boolean {
+  if (isTokenExpired(candidate)) return false
+  if (!force) return true
+  if (rejected !== undefined) return candidate.token !== rejected
+  return prior !== undefined && candidate.token !== prior.token
+}
+
+async function loadPeerReplacement(
+  store: TokenStore | undefined,
+  previousToken: string | undefined,
+  rejected: string | undefined,
+): Promise<AuthToken | undefined> {
+  if (!store) return undefined
+  for (const delayMs of INVALID_GRANT_REREAD_DELAYS_MS) {
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
+    const candidate = store.load()
+    if (
+      candidate &&
+      candidate.token !== previousToken &&
+      candidate.token !== rejected &&
+      !isTokenExpired(candidate)
+    ) {
+      return candidate
+    }
+  }
+  return undefined
 }
 
 /**

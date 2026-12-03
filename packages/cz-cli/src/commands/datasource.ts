@@ -5,6 +5,8 @@ import type { GlobalArgs } from "../cli.js"
 import { success, error, handledError, isHandledCliError } from "../output/index.js"
 import { logOperation } from "../logger.js"
 import { getStudioContext } from "./studio-context.js"
+import { confirm } from "../confirm.js"
+import { basename } from "node:path"
 
 // ---------------------------------------------------------------------------
 // Type mapping: user-friendly string → numeric code
@@ -51,9 +53,50 @@ const API = {
   META_DETAIL: "/ide-authority/v1/projectDataSources/getDataObjectMeta",
   TEST: "/ide-authority/v1/projectDataSources/testDatasource",
   SAMPLE: "/ide-authority/v1/projectDataSources/getSampleData",
+  CREATE: "/ide-authority/v1/projectDataSources/create",
+  DELETE: "/ide-authority/v1/projectDataSources/delete",
+  UPLOAD: "/clickzetta-groot/api/v1/storage/uploadFile",
 }
 
-async function apiList(sc: StudioConfig, opts: { dsName?: string; dsType?: number; page?: number; pageSize?: number }) {
+/**
+ * Connection param keys that hold an address, in priority order. A JDBC-style URL wins over
+ * host lists; types without any of them (HBase, DynamoDB, SharePoint) have no URL.
+ */
+const URL_KEYS = ["jdbcUrl", "url", "uri", "bootstrapServers", "hosts", "hostPortList", "hostAndPorts", "endpoint", "metaStoreSlbUrl", "metaStoreUrl"]
+
+/** Address of a datasource: the first address-like connection param, host lists joined by ",". */
+export function datasourceUrl(connectionParams: unknown, options?: { maskSecrets: boolean }): string | undefined {
+  const parsed = typeof connectionParams === "string" ? tryParseJson(connectionParams) : connectionParams
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+  const params = parsed as Record<string, unknown>
+  for (const key of URL_KEYS) {
+    const value = params[key]
+    if (typeof value === "string" && value) return options?.maskSecrets ? maskSecretString(value) : value
+    if (!Array.isArray(value)) continue
+    const addresses = value.filter((item): item is string => typeof item === "string" && item !== "")
+    // The string masker treats its input as one address, which may contain commas of its own.
+    if (addresses.length) return (options?.maskSecrets ? addresses.map(maskSecretString) : addresses).join(",")
+  }
+  if (typeof params.host !== "string" || !params.host) return undefined
+  const address = params.port ? `${params.host}:${params.port}` : params.host
+  return options?.maskSecrets ? maskSecretString(address) : address
+}
+
+/**
+ * Whether a datasource is usable from the project: shared with every workspace ("*") or bound
+ * to it. The backend matches the project id as a substring, so project 3360001 also matches
+ * 60001; this exact check removes those rows.
+ */
+export function datasourceScope(relatedProjectIds: unknown, projectId: number): "shared" | "workspace" | "other" | "unknown" {
+  if (typeof relatedProjectIds !== "string" || relatedProjectIds === "") return "unknown"
+  if (relatedProjectIds.trim() === "*") return "shared"
+  return relatedProjectIds.split(",").some((id) => id.trim() === String(projectId)) ? "workspace" : "other"
+}
+
+async function apiList(
+  sc: StudioConfig,
+  opts: { dsName?: string; dsType?: number; page?: number; pageSize?: number; scoped?: boolean },
+) {
   return studioRequest<{ list?: unknown[]; total?: number }>(sc, API.LIST, {
     current: opts.page ?? 1,
     pageSize: opts.pageSize ?? 20,
@@ -61,8 +104,76 @@ async function apiList(sc: StudioConfig, opts: { dsName?: string; dsType?: numbe
     pageIndex: opts.page ?? 1,
     dsName: opts.dsName,
     dsType: opts.dsType,
+    // Without projectId the backend lists every datasource of the tenant. Only `datasource list`
+    // asks for the workspace scope; name resolution for other commands keeps its tenant-wide search.
+    ...(opts.scoped && { projectId: sc.projectId, workspace: sc.workspaceName }),
     projectName: sc.workspaceName
   })
+}
+
+/**
+ * Create a datasource bound to the current workspace, the same request the
+ * Studio page sends. `params` is the connection JSON of the datasource type
+ * (hosts, username, password, SSL fields ...). Secrets go as given: the page
+ * encrypts them first, and the backend falls back to the plain value when it
+ * cannot decrypt one.
+ */
+export async function createDatasource(
+  sc: StudioConfig,
+  opts: { name: string; dsType: number; params: Record<string, unknown>; description?: string },
+) {
+  // The command's name and description are the source of truth. A dsName or dsDesc in the params
+  // file would otherwise end up different from the top-level fields of the same request.
+  const params = { ...opts.params }
+  delete params.dsName
+  delete params.dsDesc
+  return studioRequest<{ id?: number; dsName?: string; dsType?: number }>(sc, API.CREATE, {
+    projectIds: String(sc.projectId),
+    relatedProjectId: sc.projectId,
+    dsName: opts.name,
+    dsType: opts.dsType,
+    dsDesc: opts.description ?? "",
+    modelType: 1,
+    // The Studio edit page fills its form from the connection params, so the description goes in
+    // there next to dsName; the dsDesc field above only reaches the list and detail views.
+    connectionParamsList: [{
+      env: "prod",
+      connectionParam: JSON.stringify({ dsName: opts.name, ...(opts.description && { dsDesc: opts.description }), ...params }),
+    }],
+  }, undefined, "POST", { redactBody: true })
+}
+
+export async function deleteDatasource(sc: StudioConfig, id: number) {
+  return studioRequest<boolean>(sc, API.DELETE, { id })
+}
+
+/**
+ * Upload a file such as a CA certificate to Studio storage. Returns the download
+ * URL that file fields of a datasource (truststorePath, sslTruststoreLocation ...)
+ * take, like the upload button on the datasource page.
+ */
+export async function uploadDatasourceFile(sc: StudioConfig, path: string, expireSeconds?: number) {
+  const file = Bun.file(path)
+  if (!(await file.exists())) handledError("FILE_NOT_FOUND", `File not found: ${path}`)
+  const form = new FormData()
+  // Copying the bytes matters: a File wrapped around the BunFile still goes out under the full
+  // local path on the wire, and only the base name should reach storage.
+  form.append("file", new File([await file.arrayBuffer()], basename(path)))
+  const query = expireSeconds ? `?expireTimeSeconds=${expireSeconds}` : ""
+  return studioRequest<string>(sc, `${API.UPLOAD}${query}`, form)
+}
+
+/** Connection JSON from a file, or from stdin with "-", so secrets stay out of argv and shell history. */
+export async function readParamsFile(path: string): Promise<Record<string, unknown>> {
+  if (path !== "-" && !(await Bun.file(path).exists())) handledError("FILE_NOT_FOUND", `File not found: ${path}`)
+  const text = path === "-" ? await Bun.stdin.text() : await Bun.file(path).text()
+  // The parser's own error can quote the value it stopped at, which is a credential here, so the
+  // message is fixed and says nothing about the content.
+  const parsed = tryParseJson(text)
+  if (!parsed || Array.isArray(parsed)) {
+    handledError("INVALID_PARAMS", "Connection params must be a valid JSON object. The file content is not shown.")
+  }
+  return parsed as Record<string, unknown>
 }
 
 async function apiNamespaces(sc: StudioConfig, datasourceId: number) {
@@ -152,6 +263,7 @@ export async function resolveDatasource(
   sc: StudioConfig,
   nameOrId: string,
   expectedType?: number,
+  options?: { exactName: boolean },
 ): Promise<ResolvedDatasource> {
   const typeMatches = (ds: Record<string, unknown>) =>
     expectedType === undefined || Number(ds.dsType) === expectedType
@@ -184,7 +296,7 @@ export async function resolveDatasource(
   }
 
   // No exact name match.
-  if (list.length === 0) {
+  if (options?.exactName || list.length === 0) {
     const typeNote = expectedType !== undefined ? ` of type ${dsTypeLabel(expectedType)}` : ""
     handledError("DATASOURCE_NOT_FOUND", `Datasource '${nameOrId}'${typeNote} not found.`)
   }
@@ -533,6 +645,14 @@ export function registerDatasourceCommand(cli: Argv<GlobalArgs>): void {
             .option("type", { type: "string", describe: `Filter by type: ${Object.keys(DS_TYPE_MAP).join(", ")}` })
             .option("page", { type: "number", default: 1, describe: "Page number" })
             .option("page-size", { type: "number", default: 20, describe: "Items per page" })
+            .option("tenant-id", {
+              type: "number",
+              describe: "Expected tenant id. The tenant comes from the login and cannot be switched; the command fails with SCOPE_MISMATCH when it differs",
+            })
+            .option("instance-id", {
+              type: "number",
+              describe: "Expected instance id. Select the instance with --instance (name); the command fails with SCOPE_MISMATCH when its id differs",
+            })
             .option("show-secrets", {
               type: "boolean",
               default: false,
@@ -547,22 +667,41 @@ export function registerDatasourceCommand(cli: Argv<GlobalArgs>): void {
             if (argv.type && dsType === undefined) {
               error("INVALID_TYPE", `Unknown datasource type '${argv.type}'. Valid: ${Object.keys(DS_TYPE_MAP).join(", ")}`, { format }); return
             }
-            const resp = await apiList(sc, { dsName: argv.name, dsType, page: argv.page, pageSize: argv["page-size"] })
+            if (argv["tenant-id"] !== undefined && argv["tenant-id"] !== sc.tenantId) {
+              error("SCOPE_MISMATCH", `--tenant-id ${argv["tenant-id"]} does not match the logged-in tenant ${sc.tenantId}. The tenant is fixed by the login; use another profile to query another tenant.`, { format }); return
+            }
+            if (argv["instance-id"] !== undefined && argv["instance-id"] !== sc.instanceId) {
+              error("SCOPE_MISMATCH", `--instance-id ${argv["instance-id"]} does not match instance '${sc.instanceName}' (id ${sc.instanceId}). Select the instance with --instance <name>.`, { format }); return
+            }
+            const resp = await apiList(sc, { dsName: argv.name, dsType, page: argv.page, pageSize: argv["page-size"], scoped: true })
             const data = (resp.data && typeof resp.data === "object" ? resp.data : {}) as Record<string, unknown>
-            const list = (Array.isArray(data.list) ? data.list : Array.isArray(resp.data) ? resp.data : []) as Record<string, unknown>[]
+            const fetched = (Array.isArray(data.list) ? data.list : Array.isArray(resp.data) ? resp.data : []) as Record<string, unknown>[]
+            const list = fetched.filter((ds) => datasourceScope(ds.relatedProjectIds, sc.projectId) !== "other")
+            const outOfScope = fetched.length - list.length
+            const unknownScope = list.filter((ds) => datasourceScope(ds.relatedProjectIds, sc.projectId) === "unknown").length
             const total = (data.total as number | undefined) ?? list.length
-            const rows = list.map((ds) => ({
-              id: ds.id ?? ds.dsId,
-              name: ds.dsName ?? ds.name,
-              type: DS_TYPE_NAMES[Number(ds.dsType)] ?? ds.dsType,
-              status: ds.status,
-              connectionParams: argv["show-secrets"] ? ds.connectionParams : maskSecrets(ds.connectionParams),
-              testFailedReason:ds.testFailedReason
-            }))
+            const rows = list.map((ds) => {
+              return {
+                id: ds.id ?? ds.dsId,
+                name: ds.dsName ?? ds.name,
+                type: DS_TYPE_NAMES[Number(ds.dsType)] ?? ds.dsType,
+                status: ds.status,
+                url: datasourceUrl(ds.connectionParams, { maskSecrets: !argv["show-secrets"] }),
+                // Rows of other workspaces are filtered out above, so this is shared, workspace or unknown.
+                scope: datasourceScope(ds.relatedProjectIds, sc.projectId),
+                tenantId: ds.tenantId ?? sc.tenantId,
+                instanceId: ds.instanceId ?? sc.instanceId,
+                connectionParams: argv["show-secrets"] ? ds.connectionParams : maskSecrets(ds.connectionParams),
+                testFailedReason: ds.testFailedReason,
+              }
+            })
             logOperation("datasource list", { ok: true, rows: rows.length, timeMs: Date.now() - t0 })
             success(rows, {
               format, timeMs: Date.now() - t0,
-              aiMessage: `Page ${argv.page}, showing ${rows.length} of ${total} datasources.`,
+              aiMessage: `Tenant ${sc.tenantId}, instance ${sc.instanceName} (${sc.instanceId}), workspace ${sc.workspaceName} (project ${sc.projectId}). `
+                + `Page ${argv.page}, showing ${rows.length} of ${total} datasources; scope 'shared' means usable from every workspace, 'unknown' means the backend gave no membership.`
+                + (outOfScope > 0 ? ` Dropped ${outOfScope} row(s) the backend matched by id substring but that belong to other workspaces; the total may count them.` : "")
+                + (unknownScope > 0 ? ` ${unknownScope} row(s) carry no workspace membership from the backend; their scope is 'unknown'.` : ""),
             })
           } catch (err) {
             logOperation("datasource list", { ok: false, timeMs: Date.now() - t0 })
@@ -700,6 +839,95 @@ export function registerDatasourceCommand(cli: Argv<GlobalArgs>): void {
             }
           } catch (err) {
             logOperation("datasource test", { ok: false, timeMs: Date.now() - t0 })
+            reportDatasourceError(err, format)
+          }
+        },
+      )
+      // ── create ────────────────────────────────────────────────────────
+      .command(
+        "create <name>",
+        "Create a data source in the current workspace from a connection-params JSON file. Run 'datasource test <name>' afterwards to check connectivity.",
+        (y) =>
+          y
+            .positional("name", { type: "string", demandOption: true, describe: "Datasource name" })
+            .option("type", { type: "string", demandOption: true, describe: `Datasource type: ${Object.keys(DS_TYPE_MAP).join(", ")}, or the numeric code` })
+            // A plain string option leaves a separate "-" token as a positional in yargs.
+            .option("params-file", { type: "string", nargs: 1, demandOption: true, describe: "JSON object of connection params (hosts, username, password, SSL fields ...); '-' reads stdin. Kept out of argv so secrets do not reach shell history" })
+            .option("description", { type: "string", describe: "Datasource description" }),
+        async (argv) => {
+          const format = argv.format
+          const t0 = Date.now()
+          try {
+            const dsType = parseDsType(argv.type as string)
+            if (dsType === undefined) {
+              error("INVALID_TYPE", `Unknown datasource type '${argv.type}'. Valid: ${Object.keys(DS_TYPE_MAP).join(", ")}`, { format }); return
+            }
+            const params = await readParamsFile(argv["params-file"] as string)
+            if (JSON.stringify(maskSecrets(params)) !== JSON.stringify(params)) {
+              process.stderr.write("Warning: the credentials in the params file are sent as given and stored unencrypted by the backend. The Studio web page encrypts them before saving.\n")
+            }
+            const sc = await getStudioContext(argv)
+            const resp = await createDatasource(sc, { name: argv.name as string, dsType, params, description: argv.description })
+            const id = resp.data?.id
+            logOperation("datasource create", { ok: true, timeMs: Date.now() - t0 })
+            success({ id, name: argv.name, type: dsTypeLabel(dsType) }, {
+              format, timeMs: Date.now() - t0,
+              aiMessage: `Datasource '${argv.name}' created (id=${id}). Check it with: cz-cli datasource test ${id ?? argv.name}`,
+            })
+          } catch (err) {
+            logOperation("datasource create", { ok: false, timeMs: Date.now() - t0 })
+            reportDatasourceError(err, format)
+          }
+        },
+      )
+      // ── delete ────────────────────────────────────────────────────────
+      .command(
+        "delete <datasource>",
+        "[🔴 DESTRUCTIVE] Delete a data source by exact name or numeric ID. Requires confirmation. The backend refuses when tasks still use it.",
+        (y) =>
+          y
+            .positional("datasource", { type: "string", demandOption: true, describe: "Exact datasource name or numeric ID" })
+            .option("yes", { alias: "y", type: "boolean", default: false, describe: "Skip confirmation" }),
+        async (argv) => {
+          const format = argv.format
+          const t0 = Date.now()
+          try {
+            const sc = await getStudioContext(argv)
+            const ds = await resolveDatasource(sc, argv.datasource as string, undefined, { exactName: true })
+            if (!argv.yes) {
+              const ok = await confirm(`Delete datasource '${ds.name}' (id=${ds.id})? This is irreversible.`)
+              if (!ok) {
+                success({ message: "Cancelled by user.", action: "datasource.delete", executed: false }, { format })
+                return
+              }
+            }
+            await deleteDatasource(sc, ds.id)
+            logOperation("datasource delete", { ok: true, timeMs: Date.now() - t0 })
+            success({ id: ds.id, name: ds.name, deleted: true }, { format, timeMs: Date.now() - t0, aiMessage: `Datasource '${ds.name}' deleted.` })
+          } catch (err) {
+            logOperation("datasource delete", { ok: false, timeMs: Date.now() - t0 })
+            reportDatasourceError(err, format)
+          }
+        },
+      )
+      // ── upload-file ───────────────────────────────────────────────────
+      .command(
+        "upload-file <path>",
+        "Upload a file (e.g. a CA certificate) to Studio storage and print its URL, for file fields in 'datasource create' params such as truststorePath.",
+        (y) =>
+          y
+            .positional("path", { type: "string", demandOption: true, describe: "Local file path" })
+            .option("expire-seconds", { type: "number", describe: "Lifetime of the returned URL in seconds (server default: one year)" }),
+        async (argv) => {
+          const format = argv.format
+          const t0 = Date.now()
+          try {
+            const sc = await getStudioContext(argv)
+            const resp = await uploadDatasourceFile(sc, argv.path as string, argv["expire-seconds"])
+            logOperation("datasource upload-file", { ok: true, timeMs: Date.now() - t0 })
+            success({ url: resp.data }, { format, timeMs: Date.now() - t0, aiMessage: "Put this URL into the file field of the datasource params." })
+          } catch (err) {
+            logOperation("datasource upload-file", { ok: false, timeMs: Date.now() - t0 })
             reportDatasourceError(err, format)
           }
         },

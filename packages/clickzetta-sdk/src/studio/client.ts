@@ -13,18 +13,23 @@ function debugString(value: unknown): string {
   return text.length > 2000 ? `${text.slice(0, 2000)}...<truncated>` : text
 }
 
+export interface StudioRequestOptions extends Pick<ClientOptions, "maxRetries"> {
+  /** Keep the request body out of the debug log. Use it for bodies that carry credentials. */
+  redactBody?: boolean
+}
+
 export async function studioRequest<T>(
   config: StudioConfig,
   path: string,
   body: unknown,
   extraHeaders?: Record<string, string>,
   method: string = "POST",
-  transport: Pick<ClientOptions, "maxRetries"> = {},
+  options: StudioRequestOptions = {},
 ) {
   // Draft and ad hoc endpoints can echo parameter values in failure responses.
   const sensitiveResponse = path === FILE_DETAIL || path === SAVE_FILE_CONFIGURATION || path === ADHOC_EXECUTE || path === RUN_DETAIL
   const opts: ClientOptions = {
-    ...transport,
+    maxRetries: options.maxRetries,
     baseUrl: config.baseUrl,
     tokens: config.tokens,
     omitResponseBodyInErrors: sensitiveResponse,
@@ -54,7 +59,7 @@ export async function studioRequest<T>(
         key, PARAMETER_FIELDS.has(key) || key === "params" ? "[redacted]" : value,
       ]))
       : body
-    process.stderr.write(`[debug] studioRequest: ${method} ${config.baseUrl}${path} body=${debugString(debugBody)} headers=${debugString(debugHeaders)}\n`)
+    process.stderr.write(`[debug] studioRequest: ${method} ${config.baseUrl}${path} body=${options.redactBody ? "<redacted>" : debugString(debugBody)} headers=${debugString(debugHeaders)}\n`)
   }
   const resp = await request<T>(opts, path, body, method)
   const code = sensitiveResponse ? resp?.code : resp.code

@@ -26,6 +26,8 @@ import {
   recoverCdcTables,
   listRealtimeTasks,
   listPipelineTables,
+  queryTasksByTable,
+  type TableMatchType,
   parseTaskDependencyOut,
   startRealtimeTask,
   stopRealtimeTask,
@@ -169,13 +171,42 @@ const SYSTEM_PARAM_NAMES = new Set([
   "sys_task_id", "sys_task_name", "sys_task_owner",
 ])
 
+const VALID_PARAM_TYPES = new Set(["manual", "system", "auto"])
+type ExplicitParamType = "manual" | "system" | "auto"
+
+export interface TaskParamOverride {
+  paramValue?: string
+  paramType?: ExplicitParamType
+}
+
+function parseExplicitParamType(value: unknown): ExplicitParamType | null {
+  if (typeof value !== "string") return null
+  const normalized = value.trim()
+  return VALID_PARAM_TYPES.has(normalized) ? (normalized as ExplicitParamType) : null
+}
+
+function parseParamTypeFlags(raw: unknown): Record<string, ExplicitParamType> | null {
+  if (raw === undefined) return {}
+  const entries: [string, ExplicitParamType][] = []
+  for (const item of Array.isArray(raw) ? raw : [raw]) {
+    if (typeof item !== "string") return null
+    const eq = item.indexOf("=")
+    if (eq <= 0) return null
+    const key = item.slice(0, eq)
+    const paramType = parseExplicitParamType(item.slice(eq + 1))
+    if (!key.trim() || !paramType) return null
+    entries.push([key, paramType])
+  }
+  return Object.fromEntries(entries)
+}
+
 function inferParamType(value: string): "manual" | "system" {
   if (value.startsWith("$[")) return "system"
   if (SYSTEM_PARAM_NAMES.has(value)) return "system"
   return "manual"
 }
 
-export function parseParamValueList(raw: string) {
+export function parseParamOverrides(raw: string): Record<string, TaskParamOverride> | null {
   const cleaned = raw.trim().replace(/^'([\s\S]*)'$/, "$1").trim()
   const candidates = [cleaned]
   if (cleaned.includes('\\"')) candidates.push(cleaned.replace(/\\"/g, "\""))
@@ -199,17 +230,53 @@ export function parseParamValueList(raw: string) {
   }
   const parsed = tryJson() ?? tryRelaxed()
   if (!isRecord(parsed)) return null
-  const entries = Object.entries(parsed)
-  if (!entries.every((entry): entry is [string, string] => entry[0].trim().length > 0 && typeof entry[1] === "string")) return null
-  return entries.map(([k, v], i) => ({
-    encrypt: false,
-    id: String(Date.now() + i),
-    ignore: false,
-    paramKey: k,
-    paramType: inferParamType(v),
-    paramValue: v,
-    ref: 0,
-  }))
+  const entries: [string, TaskParamOverride][] = []
+  for (const [k, v] of Object.entries(parsed)) {
+    if (!k.trim()) return null
+    if (typeof v === "string") {
+      entries.push([k, { paramValue: v }])
+      continue
+    }
+    if (!isRecord(v)) return null
+    const keys = Object.keys(v)
+    if (keys.length === 0 || !keys.every((field) => field === "value" || field === "paramValue" || field === "paramType")) {
+      return null
+    }
+    if (v.value !== undefined && typeof v.value !== "string") return null
+    if (v.paramValue !== undefined && typeof v.paramValue !== "string") return null
+    if (v.value !== undefined && v.paramValue !== undefined && v.value !== v.paramValue) return null
+    const paramValue = (v.paramValue ?? v.value) as string | undefined
+    let paramType: ExplicitParamType | undefined
+    if (v.paramType !== undefined) {
+      const parsedType = parseExplicitParamType(v.paramType)
+      if (!parsedType) return null
+      paramType = parsedType
+    }
+    if (paramValue === undefined && paramType === undefined) return null
+    entries.push([k, { ...(paramValue !== undefined && { paramValue }), ...(paramType !== undefined && { paramType }) }])
+  }
+  return Object.fromEntries(entries)
+}
+
+export function parseParamValueList(raw: string, paramTypes: Record<string, ExplicitParamType> = {}) {
+  const overrides = parseParamOverrides(raw)
+  if (!overrides) return null
+  const entries = Object.entries(overrides)
+  if (!entries.every((entry): entry is [string, TaskParamOverride & { paramValue: string }] => entry[1].paramValue !== undefined)) {
+    return null
+  }
+  return entries.map(([k, entry], i) => {
+    const explicitType = Object.hasOwn(paramTypes, k) ? paramTypes[k] : entry.paramType
+    return {
+      encrypt: false,
+      id: String(Date.now() + i),
+      ignore: false,
+      paramKey: k,
+      paramType: explicitType ?? inferParamType(entry.paramValue),
+      paramValue: entry.paramValue,
+      ref: 0,
+    }
+  })
 }
 
 class TaskDraftError extends Error {
@@ -220,30 +287,58 @@ class TaskDraftError extends Error {
 
 export function mergeTaskParamValueList(
   existingParams: Record<string, unknown>[],
-  overrideMap: Record<string, string>,
+  overrideMap: Record<string, string | TaskParamOverride>,
+  paramTypes: Record<string, ExplicitParamType> = {},
 ): unknown[] {
+  const resolveOverride = (key: string): TaskParamOverride => {
+    const raw = Object.hasOwn(overrideMap, key) ? overrideMap[key] : undefined
+    const paramValue = typeof raw === "string" ? raw : raw?.paramValue
+    const rawType = typeof raw === "object" && raw !== null ? raw.paramType : undefined
+    const paramType = Object.hasOwn(paramTypes, key) ? paramTypes[key] : rawType
+    return {
+      ...(paramValue !== undefined && { paramValue }),
+      ...(paramType !== undefined && { paramType }),
+    }
+  }
+
   const updated = existingParams.map((param) => {
     const key = String(param.paramKey ?? param.paramName ?? "")
-    if (!Object.hasOwn(overrideMap, key)) return param
+    if (!Object.hasOwn(overrideMap, key) && !Object.hasOwn(paramTypes, key)) return param
     if ((param.encrypt != null && param.encrypt !== false) || (param.ref != null && param.ref !== 0)) {
       throw new TaskDraftError("INVALID_ARGUMENTS", "Cannot override encrypted or referenced parameters. Use Studio to change those values.")
     }
-    const value = overrideMap[key]!
-    return { ...param, paramValue: value, paramType: inferParamType(value) }
+    const { paramValue, paramType } = resolveOverride(key)
+    const nextType = paramType
+      ?? (paramValue !== undefined
+        ? inferParamType(paramValue)
+        : typeof param.paramType === "string"
+          ? param.paramType
+          : inferParamType(String(param.paramValue ?? "")))
+    return {
+      ...param,
+      ...(paramValue !== undefined && { paramValue }),
+      paramType: nextType,
+    }
   })
 
   const existingKeys = new Set(existingParams.map((param) => String(param.paramKey ?? param.paramName ?? "")))
-  const newParams = Object.entries(overrideMap)
-    .filter(([key]) => !existingKeys.has(key))
-    .map(([key, value], i) => ({
+  const orderedNewKeys = [...new Set([...Object.keys(overrideMap), ...Object.keys(paramTypes)])]
+    .filter((key) => !existingKeys.has(key))
+  const newParams = orderedNewKeys.map((key, i) => {
+    const { paramValue, paramType } = resolveOverride(key)
+    if (paramValue === undefined) {
+      throw new TaskDraftError("INVALID_ARGUMENTS", `Parameter '${key}' does not exist in draft; provide a value when adding a new parameter.`)
+    }
+    return {
       encrypt: false,
       id: String(Date.now() + i),
       ignore: false,
       paramKey: key,
-      paramType: inferParamType(value),
-      paramValue: value,
+      paramType: paramType ?? inferParamType(paramValue),
+      paramValue,
       ref: 0,
-    }))
+    }
+  })
 
   return [...updated, ...newParams]
 }
@@ -527,6 +622,10 @@ async function resolveCdcPipelineId(sc: StudioConfig, task: string, format: stri
   return fileId
 }
 
+const TABLE_MATCH_TYPES: Record<string, TableMatchType> = { exact: "MATCH", like: "LIKE", prefix: "START_WITH", suffix: "END_WITH" }
+
+const PIPELINE_TYPE_NAMES: Record<number, string> = { 1: "MULTI_TABLE_MIRROR", 2: "MULTI_TABLE_MERGE", 3: "DATABASE_MIRROR" }
+
 function registerCdcCommands(cdcYargs: Argv<GlobalArgs>): Argv<GlobalArgs> {
   const tableOp = (
     apiFn: (sc: StudioConfig, pipelineId: number, tableIds: (number | string)[], workspace: string) => Promise<{ data: unknown }>,
@@ -609,6 +708,69 @@ function registerCdcCommands(cdcYargs: Argv<GlobalArgs>): Argv<GlobalArgs> {
           })
           logOperation("task cdc tables", { ok: true })
           success({ task_id: fileId, tables: resp.data }, { format, rowsKey: "tables" })
+        } catch (err) {
+          reportTaskError(err, format)
+        }
+      },
+    )
+    .command(
+      "lookup",
+      "Find which realtime pipelines sync a source table, by datasource, database and table, across all tasks. One row per source table and pipeline; no rows means no task syncs it.",
+      (y) =>
+        y
+          .option("datasource", { type: "string", demandOption: true, describe: "Source datasource name or ID" })
+          .option("db", { type: "string", describe: "Source database (exact match)" })
+          .option("schema", { type: "string", describe: "Source schema, PostgreSQL only (exact match)" })
+          .option("table", { type: "string", demandOption: true, describe: "Source table name" })
+          .option("match", { type: "string", choices: Object.keys(TABLE_MATCH_TYPES), default: "exact", describe: "How --table is matched: exact, like (contains), prefix or suffix" })
+          .option("page", { type: "number", default: 1, describe: "Page index (default: 1)" })
+          .option("page-size", { type: "number", default: 20, describe: "Page size (default: 20, max: 200)" }),
+      async (argv) => {
+        const format = argv.format
+        try {
+          const page = argv.page as number
+          if (!Number.isSafeInteger(page) || page < 1) {
+            error("INVALID_ARGUMENTS", "--page must be a positive integer", { format, exitCode: 2 })
+            return
+          }
+          const pageSize = argv["page-size"] as number
+          if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) {
+            error("INVALID_ARGUMENTS", "--page-size must be between 1 and 200", { format, exitCode: 2 })
+            return
+          }
+          const sc = await ctx(argv)
+          const ds = await resolveDatasource(sc, String(argv.datasource))
+          const exact = (value: unknown) => (value ? { type: "MATCH" as const, value: String(value) } : undefined)
+          const resp = await queryTasksByTable(sc, {
+            datasourceId: ds.id,
+            sourceDb: exact(argv.db),
+            sourceSchema: exact(argv.schema),
+            sourceTable: { type: TABLE_MATCH_TYPES[argv.match as string]!, value: String(argv.table) },
+            page,
+            pageSize,
+          })
+          const data = resp.data ?? {}
+          const rows = (data.list ?? []).map((row) => ({
+            task_id: row.taskPipelineId,
+            task_name: row.taskName,
+            pipeline_type: PIPELINE_TYPE_NAMES[Number(row.pipelineType)] ?? row.pipelineType,
+            pipeline_status: row.pipelineStatus,
+            datasource_id: row.datasourceId,
+            source_db: row.sourceDb,
+            source_schema: row.sourceSchema,
+            source_table: row.sourceTable,
+            target_db: row.targetDb,
+            target_schema: row.targetSchema,
+            target_table: row.targetTable,
+            snapshot_task_status: row.snapshotTaskStatus,
+          }))
+          logOperation("task cdc lookup", { ok: true, rows: rows.length })
+          success(rows, {
+            format,
+            aiMessage: rows.length === 0 && (data.total ?? 0) === 0
+              ? `No pipeline syncs ${argv.table} of datasource '${ds.name}' (id ${ds.id}).`
+              : `Page ${argv.page}, showing ${rows.length} of ${data.total ?? rows.length} rows (one per source table and pipeline) for datasource '${ds.name}' (id ${ds.id}).`,
+          })
         } catch (err) {
           reportTaskError(err, format)
         }
@@ -2045,7 +2207,8 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("file", { alias: "f", type: "string", describe: "Read script from file path. Alternative to --content. Use 'cat > script.sql' then --file script.sql for multi-line scripts." })
             .option("cron", { type: "string", describe: "Cron expression — ClickZetta 7-field format: sec min hr day month weekday year. e.g. '0 30 9 * * ? *' = daily 09:30, '0 0/5 * * * ? *' = every 5 min. Omit for manual-only tasks." })
             .option("vc", { type: "string", describe: "Virtual cluster code, e.g. CZCODE_DI. Use 'cz-cli --vcluster <vc>' to set globally for the session." })
-            .option("params", { type: "string", describe: 'Runtime parameters JSON. Values matching system param names (bizdate, sys_biz_day, sys_plan_day) are auto-detected. e.g. \'{"city":"beijing","dt":"bizdate"}\' — "beijing"=literal, "bizdate"=system param.' })
+            .option("params", { type: "string", describe: 'Runtime parameters JSON. Values can be strings or {"paramValue":"$[yyyyMMdd,-2d]","paramType":"manual|system|auto"}. Plain values starting with "$[" or matching system param names are auto-detected as system.' })
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a parameter in --params: key=manual|system|auto (can repeat)" })
             .option("datasource", { type: "string", describe: "JDBC datasource name or ID to bind (JDBC tasks only)" })
             .option("database", { type: "string", describe: "JDBC database/schema name (JDBC tasks only)" })
             .option("description", { type: "string", describe: "Task description" }),
@@ -2069,10 +2232,23 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             }
             const parsedFileType = parseTaskType(argv.type as string)
             const uiOnly = UI_ONLY_FILE_TYPES.has(parsedFileType)
-            const paramValueList = argv.params === undefined ? undefined : parseParamValueList(argv.params)
-            if (paramValueList === null) {
-              error("INVALID_ARGUMENTS", "--params must be an object with non-blank names and string values.", { format, exitCode: 2 })
+            const paramTypes = parseParamTypeFlags(argv["param-type"])
+            if (paramTypes === null) {
+              error("INVALID_ARGUMENTS", "--param-type must be key=manual|system|auto with a non-blank parameter name.", { format, exitCode: 2 })
               return
+            }
+            const paramValueList = argv.params === undefined ? undefined : parseParamValueList(argv.params, paramTypes)
+            if (paramValueList === null) {
+              error("INVALID_ARGUMENTS", "--params must be an object with non-blank names and string values or {value/paramValue, paramType} objects.", { format, exitCode: 2 })
+              return
+            }
+            if (Object.keys(paramTypes).length > 0) {
+              const paramKeys = new Set((paramValueList ?? []).map((param) => param.paramKey))
+              const missing = Object.keys(paramTypes).find((key) => !paramKeys.has(key))
+              if (missing !== undefined) {
+                error("INVALID_ARGUMENTS", `--param-type '${missing}' requires a matching parameter in --params.`, { format, exitCode: 2 })
+                return
+              }
             }
             const sc = await ctx(argv)
             const folderRaw = (argv.folder as string | undefined)?.trim()
@@ -2427,9 +2603,10 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .positional("task", { type: "string", demandOption: true })
             .option("content", { type: "string", describe: "Script content" })
             .option("file", { alias: "f", type: "string", describe: "Read content from file" })
-            .option("clear-params", { type: "boolean", describe: "Remove all runtime parameters. Conflicts with --params." })
-            .conflicts("clear-params", "params")
-            .option("params", { type: "string", describe: 'Merge runtime parameter values by key. Values starting with "$[" or matching system param names (bizdate, sys_biz_day, sys_plan_day, etc.) are treated as system/expression params automatically. e.g. \'{"city":"beijing","dt":"bizdate","yesterday":"$[yyyy-MM-dd,-1d]"}\'' })
+            .option("clear-params", { type: "boolean", describe: "Remove all runtime parameters. Conflicts with --params and --param-type." })
+            .conflicts("clear-params", ["params", "param-type"])
+            .option("params", { type: "string", describe: 'Merge runtime parameters by key. Values can be strings or {"paramValue":"$[yyyyMMdd,-2d]","paramType":"manual|system|auto"} (omit paramValue to change only paramType on an existing param).' })
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a parameter: key=manual|system|auto (can repeat)" })
             .option("datasource", { type: "string", describe: "JDBC datasource name or ID to bind (auto-resolves dsType)" })
             .option("database", { type: "string", describe: "JDBC database/schema name to USE after connecting" }),
         async (argv) => {
@@ -2439,17 +2616,22 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               error("INVALID_ARGUMENTS", "Exactly one of --content or --file is required.", { format, exitCode: 2 })
               return
             }
-            const overrides = argv.params === undefined ? undefined : parseParamValueList(argv.params as string)
+            const overrides = argv.params === undefined ? undefined : parseParamOverrides(argv.params as string)
             if (overrides === null) {
-              error("INVALID_ARGUMENTS", "--params must be an object with non-blank names and string values. Draft was not saved.", { format })
+              error("INVALID_ARGUMENTS", "--params must be an object with non-blank names and string values or {value/paramValue, paramType} objects. Draft was not saved.", { format })
+              return
+            }
+            const paramTypes = parseParamTypeFlags(argv["param-type"])
+            if (paramTypes === null) {
+              error("INVALID_ARGUMENTS", "--param-type must be key=manual|system|auto with a non-blank parameter name. Draft was not saved.", { format })
               return
             }
             const text = argv.content ?? readFileSync(argv.file as string, "utf-8")
             const sc = await ctx(argv)
             const fileId = await resolveTaskId(sc, argv.task as string, format)
             const existing = await readDraftParamsForSave(sc, fileId, format, { requireNonStudioType: true })
-            const paramValueList = overrides
-              ? mergeTaskParamValueList(existing, Object.fromEntries(overrides.map((param) => [param.paramKey, param.paramValue])))
+            const paramValueList = overrides || Object.keys(paramTypes).length > 0
+              ? mergeTaskParamValueList(existing, overrides ?? {}, paramTypes)
               : argv.clearParams ? [] : existing
             // Build adhocConfigs for JDBC datasource binding
             let adhocConfigs: string | undefined
@@ -2848,12 +3030,18 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("dep-tasks", { type: "string", describe: "Dependency tasks JSON array. Each item requires taskId (number) and taskName (string), e.g. '[{\"taskId\":123,\"taskName\":\"upstream_task\"}]'" })
             .option("outputs", { type: "string", choices: ["keep", "replace", "clear"], describe: "Output table action" })
             .option("output-tables", { type: "string", describe: "Output tables JSON array, e.g. '[{\"outputTableName\":\"ws.table\",\"refTableName\":\"ws.public.table\"}]'" })
-            .option("param", { type: "array", string: true, describe: "Set task param: key=value (can repeat)" }),
+            .option("param", { type: "array", string: true, describe: "Set task param: key=value (can repeat)" })
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a parameter: key=manual|system|auto (can repeat)" }),
         async (argv) => {
           const format = argv.format
           try {
             const scheduleCreatedType = parseScheduleCreatedType(argv["schedule-created-type"], format)
-            const configOpts = ["schedule-created-type", "retry-count", "retry-interval", "retry-unit", "rerun-property", "self-depends", "vc", "vcluster", "vc-id", "schema", "timeout", "timeout-unit", "auto-lineage", "deps", "outputs", "output-tables", "param"] as const
+            const paramTypes = parseParamTypeFlags(argv["param-type"])
+            if (paramTypes === null) {
+              error("INVALID_ARGUMENTS", "--param-type must be key=manual|system|auto with a non-blank parameter name.", { format })
+              return
+            }
+            const configOpts = ["schedule-created-type", "retry-count", "retry-interval", "retry-unit", "rerun-property", "self-depends", "vc", "vcluster", "vc-id", "schema", "timeout", "timeout-unit", "auto-lineage", "deps", "outputs", "output-tables", "param", "param-type"] as const
             if (!configOpts.some((k) => argv[k] != null)) {
               error("INVALID_ARGUMENTS", "At least one configuration option is required.", { format, exitCode: 2 })
               return
@@ -2892,14 +3080,15 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
 
             const draft = draftParameters((await getTaskDetail(sc, fileId)).data)
             const paramOverrides = (argv.param as string[] | undefined) ?? []
-            const paramValueList = paramOverrides.length > 0
-              ? mergeTaskParamValueList(draft.params, Object.fromEntries(paramOverrides.flatMap((param) => {
-                const eq = param.indexOf("=")
-                if (eq < 0) return []
-                const key = param.slice(0, eq)
-                if (!key.trim()) handledError("INVALID_ARGUMENTS", "--param requires a non-blank parameter name.", { format })
-                return [[key, param.slice(eq + 1)]]
-              })))
+            const overrideMap = Object.fromEntries(paramOverrides.flatMap((param) => {
+              const eq = param.indexOf("=")
+              if (eq < 0) return []
+              const key = param.slice(0, eq)
+              if (!key.trim()) handledError("INVALID_ARGUMENTS", "--param requires a non-blank parameter name.", { format })
+              return [[key, param.slice(eq + 1)]]
+            }))
+            const paramValueList = Object.keys(overrideMap).length > 0 || Object.keys(paramTypes).length > 0
+              ? mergeTaskParamValueList(draft.params, overrideMap, paramTypes)
               : draft.params.length > 0 ? draft.params : undefined
             const contentSave = paramValueList === undefined ? undefined : {
               dataFileContent: readDraftScript(draft.detail, draft.taskDetail),
@@ -3297,6 +3486,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("content", { type: "string", describe: "Override script content" })
             .option("file", { alias: "f", type: "string", describe: "Read override content from file" })
             .option("param", { type: "array", string: true, describe: "Parameter KEY=VALUE" })
+            .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType when used with --save-params: key=manual|system|auto (can repeat)" })
             .option("datasource", { type: "string", describe: "Datasource name or ID for JDBC tasks (auto-resolved from task config if omitted)" })
             .option("database", { type: "string", describe: "Database/schema to USE for JDBC tasks (auto-resolved from task config if omitted)" })
             .option("max-wait-seconds", {
@@ -3310,6 +3500,15 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           let execution: { task_id: number; run_id?: string | number; submission_status: "unknown" | "submitted"; execution_status: string } | undefined
           try {
+            const paramTypes = parseParamTypeFlags(argv["param-type"])
+            if (paramTypes === null) {
+              error("INVALID_ARGUMENTS", "--param-type must be key=manual|system|auto with a non-blank parameter name.", { format })
+              return
+            }
+            if (Object.keys(paramTypes).length > 0 && !argv["save-params"]) {
+              error("INVALID_ARGUMENTS", "--param-type requires --save-params on task execute.", { format })
+              return
+            }
             const paramArgs = argv.param ?? []
             const paramEntries = paramArgs.flatMap((param) => {
               const eq = param.indexOf("=")
@@ -3332,10 +3531,10 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               getTaskDetail(sc, fileId),
               getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId }).catch(() => null),
             ])
-            const initialDraft = argv["save-params"] && paramEntries.length > 0
+            const initialDraft = argv["save-params"] && (paramEntries.length > 0 || Object.keys(paramTypes).length > 0)
               ? draftParameters(detail.data)
               : undefined
-            if (initialDraft) mergeTaskParamValueList(initialDraft.params, cliParams)
+            if (initialDraft) mergeTaskParamValueList(initialDraft.params, cliParams, paramTypes)
             const data = detail.data as Record<string, unknown> | undefined
             const taskDetail = (
               typeof data?.taskDetail === "object" && data?.taskDetail !== null ? data.taskDetail : data
@@ -3537,7 +3736,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                       updateBy: String(sc.userId),
                       instanceName: sc.instanceName,
                       replaceEscapedChars: false,
-                      paramValueList: mergeTaskParamValueList(draft.params, cliParams),
+                      paramValueList: mergeTaskParamValueList(draft.params, cliParams, paramTypes),
                     })
                   } catch {
                     logOperation("task execute save-params", { ok: false })
@@ -3874,12 +4073,31 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                 .option("content", { type: "string" })
                 .option("file", { alias: "f", type: "string" })
                 .option("param", { type: "array", string: true, describe: "Set param with manual default value (ref=0): key=value. Re-save replaces ALL params — include all desired params each time." })
+                .option("param-type", { type: "string", nargs: 1, describe: "Set explicit paramType for a --param entry: key=manual|system|auto (can repeat)" })
                 .option("flow-param", { type: "array", string: true, describe: "Set param inherited from parent flow (ref=2): key only, no value. At runtime, value comes from flow execution params." })
                 .option("output-param", { type: "array", string: true, describe: "Declare this node's output param: key (defaults to '_output'). Value is $[output]. Downstream nodes reference it via --input-param." })
                 .option("input-param", { type: "array", string: true, describe: "Set input param from an upstream node's output: key=upstreamNodeName. The upstream node name is resolved to a dependency id via the flow DAG." }),
             async (argv) => {
               const format = argv.format
               try {
+                const paramTypes = parseParamTypeFlags(argv["param-type"])
+                if (paramTypes === null) {
+                  error("INVALID_ARGUMENTS", "--param-type must be key=manual|system|auto with a non-blank parameter name.", { format, exitCode: 2 })
+                  return
+                }
+                const paramList = ((argv.param as string[] | undefined) ?? []).map((p, i) => {
+                  const eq = p.indexOf("=")
+                  const key = eq > 0 ? p.slice(0, eq) : p
+                  const val = eq > 0 ? p.slice(eq + 1) : ""
+                  const paramType = Object.hasOwn(paramTypes, key) ? paramTypes[key]! : inferParamType(val)
+                  return { encrypt: false, id: String(Date.now() + i), ignore: false, paramKey: key, paramType, paramValue: val, ref: 0 }
+                })
+                const nodeParamKeys = new Set(paramList.map((p) => p.paramKey))
+                const missingTypeKey = Object.keys(paramTypes).find((key) => !nodeParamKeys.has(key))
+                if (missingTypeKey !== undefined) {
+                  error("INVALID_ARGUMENTS", `--param-type '${missingTypeKey}' requires a matching --param entry on flow node-save.`, { format, exitCode: 2 })
+                  return
+                }
                 const sc = await ctx(argv)
                 const fileId = await resolveTaskId(sc, argv.task as string, format)
                 if (!argv["node-id"] && !argv.name) { error("INVALID_ARGUMENTS", "Provide --node-id or --name.", { format, exitCode: 2 }); return }
@@ -3902,13 +4120,6 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                   const existing = await getFlowNodeDetail(sc, fileId, nodeId)
                   finalContent = ((existing.data as Record<string, unknown>)?.fileContent as string | undefined) ?? ""
                 }
-                // Build paramValueList from --param key=value
-                const paramList = ((argv.param as string[] | undefined) ?? []).map((p, i) => {
-                  const eq = p.indexOf("=")
-                  const key = eq > 0 ? p.slice(0, eq) : p
-                  const val = eq > 0 ? p.slice(eq + 1) : ""
-                  return { encrypt: false, id: String(Date.now() + i), ignore: false, paramKey: key, paramType: inferParamType(val), paramValue: val, ref: 0 }
-                })
                 const flowParamList = ((argv["flow-param"] as string[] | undefined) ?? []).map((p, i) => {
                   // ref: 2 = inherit from parent flow, no value stored
                   return { encrypt: false, id: String(Date.now() + 1000 + i), ignore: false, paramKey: p.split("=")[0], paramType: "auto", ref: 2 }

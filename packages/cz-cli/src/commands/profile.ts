@@ -1,15 +1,15 @@
 import type { Argv } from "yargs"
 import { commandGroup } from "../command-group.js"
 import { spawnSync } from "node:child_process"
-import { readFileSync, mkdirSync, writeFileSync, renameSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { parse as parseTOML, stringify as stringifyTOML } from "smol-toml"
+import { parse as parseTOML } from "smol-toml"
 import { JobStatus } from "@clickzetta/sdk"
 import type { GlobalArgs } from "../cli.js"
 import { success, error } from "../output/index.js"
 import { logOperation } from "../logger.js"
-import { loadProfiles, saveProfiles, getDefaultProfileName, deriveAuthType, explicitAuthType, invalidAuthType, invalidAuthTypeMessage, AUTH_TYPE, type ProfileEntry } from "../connection/profile-store.js"
+import { loadProfiles, mutateProfilesFile, getDefaultProfileName, deriveAuthType, explicitAuthType, invalidAuthType, invalidAuthTypeMessage, AUTH_TYPE, type ProfileEntry } from "../connection/profile-store.js"
 import { parseJdbcUrl } from "../connection/jdbc.js"
 import { registerBootstrapCommands } from "./profile-bootstrap.js"
 import { getExecContext, execSql, isQueryResult } from "./exec.js"
@@ -50,15 +50,6 @@ function loadFullFile(): Record<string, unknown> {
   } catch {
     return {}
   }
-}
-
-function saveFullFile(data: Record<string, unknown>): void {
-  mkdirSync(profilesDir(), { recursive: true })
-  const content = stringifyTOML(data)
-  const file = profilesFilePath()
-  const tmp = file + ".tmp." + Date.now()
-  writeFileSync(tmp, content, "utf-8")
-  renameSync(tmp, file)
 }
 
 function maskSecret(val: string, prefixLen = 8): string {
@@ -278,10 +269,9 @@ export function registerProfileCommand(cli: Argv<GlobalArgs>): void {
         async (argv) => {
           const format = argv.format
           try {
-            const data = loadFullFile()
-            const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
+            const existingProfiles = loadProfiles()
             const name = argv.name as string
-            if (profiles[name]) {
+            if (existingProfiles[name]) {
               return error("PROFILE_EXISTS", `Profile '${name}' already exists`, { format })
             }
             let jdbcCfg: Partial<import("@clickzetta/sdk").ConnectionConfig> | undefined
@@ -379,12 +369,23 @@ export function registerProfileCommand(cli: Argv<GlobalArgs>): void {
                 return error("CONNECTION_FAILED", `Failed to connect: ${err instanceof Error ? err.message : String(err)}`, { format })
               }
             }
-            profiles[name] = profileObj
-            data.profiles = profiles
-            if (Object.keys(profiles).length === 1) {
-              data.default_profile = name
+            let collided = false
+            mutateProfilesFile((current) => {
+              const profiles = (current.profiles ?? {}) as Record<string, ProfileEntry>
+              if (profiles[name]) {
+                collided = true
+                return undefined
+              }
+              profiles[name] = profileObj
+              current.profiles = profiles
+              if (Object.keys(profiles).length === 1) {
+                current.default_profile = name
+              }
+              return current
+            })
+            if (collided) {
+              return error("PROFILE_EXISTS", `Profile '${name}' already exists`, { format })
             }
-            saveFullFile(data)
             logOperation("profile create", { ok: true })
             success({ message: `Profile '${name}' created successfully` }, { format })
           } catch (err) {
@@ -457,12 +458,10 @@ export function registerProfileCommand(cli: Argv<GlobalArgs>): void {
         (argv) => {
           const format = argv.format
           try {
-            const data = loadFullFile()
-            const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
             const name = argv.name as string
             const key = argv.key as string
             const value = argv.value as string
-            if (!profiles[name]) {
+            if (!loadProfiles()[name]) {
               return error("PROFILE_NOT_FOUND", `Profile '${name}' not found`, { format })
             }
             if (!VALID_UPDATE_KEYS.includes(key) && !key.startsWith("header.")) {
@@ -484,46 +483,58 @@ export function registerProfileCommand(cli: Argv<GlobalArgs>): void {
                 return error("INVALID_ARGUMENTS", invalidAuthTypeMessage(name, invalid), { format })
               }
             }
-            if (key.startsWith("header.")) {
-              const headerName = key.slice(7)
-              // Store headers as a nested "header" dict (matching Python behavior)
-              const headerDict = (profiles[name].header ?? {}) as Record<string, string>
-              if (value === "") {
-                // Empty value deletes the header key (matching Python behavior)
-                delete headerDict[headerName]
-              } else {
-                headerDict[headerName] = value
+            let missing = false
+            mutateProfilesFile((data) => {
+              const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
+              if (!profiles[name]) {
+                missing = true
+                return undefined
               }
-              if (Object.keys(headerDict).length > 0) {
-                profiles[name].header = headerDict
-              } else {
-                delete profiles[name].header
+              if (key.startsWith("header.")) {
+                const headerName = key.slice(7)
+                // Store headers as a nested "header" dict (matching Python behavior)
+                const headerDict = (profiles[name].header ?? {}) as Record<string, string>
+                if (value === "") {
+                  // Empty value deletes the header key (matching Python behavior)
+                  delete headerDict[headerName]
+                }
+                if (value !== "") {
+                  headerDict[headerName] = value
+                }
+                if (Object.keys(headerDict).length > 0) profiles[name].header = headerDict
+                if (Object.keys(headerDict).length === 0) delete profiles[name].header
+                // Remove legacy flat header.X keys if present
+                delete profiles[name][key]
               }
-              // Remove legacy flat header.X keys if present
-              delete profiles[name][key]
-            } else if (key === "auth_type" && value === "") {
-              // Removing the pin, not storing an empty string: an empty auth_type is
-              // read as unset, and leaving the key behind would be a confusing way
-              // to say "absent".
-              delete profiles[name].auth_type
-            } else if (key === "auth_type") {
-              // Normalized on write so the stored value matches what the readers
-              // compare against (they lowercase and trim). Deliberately NOT applied
-              // to other keys: a password may legitimately contain surrounding
-              // whitespace, so trimming those would silently corrupt credentials.
-              profiles[name].auth_type = value.trim().toLowerCase()
-            } else {
-              profiles[name][key] = key === "protocol" ? value.toLowerCase() : value
+              if (!key.startsWith("header.") && key === "auth_type" && value === "") {
+                // Removing the pin, not storing an empty string: an empty auth_type is
+                // read as unset, and leaving the key behind would be a confusing way
+                // to say "absent".
+                delete profiles[name].auth_type
+              }
+              if (!key.startsWith("header.") && key === "auth_type" && value !== "") {
+                // Normalized on write so the stored value matches what the readers
+                // compare against (they lowercase and trim). Deliberately NOT applied
+                // to other keys: a password may legitimately contain surrounding
+                // whitespace, so trimming those would silently corrupt credentials.
+                profiles[name].auth_type = value.trim().toLowerCase()
+              }
+              if (!key.startsWith("header.") && key !== "auth_type") {
+                profiles[name][key] = key === "protocol" ? value.toLowerCase() : value
+              }
+              if (key === "pat") {
+                delete profiles[name].username
+                delete profiles[name].password
+              }
+              if (key === "username" || key === "password") {
+                delete profiles[name].pat
+              }
+              data.profiles = profiles
+              return data
+            })
+            if (missing) {
+              return error("PROFILE_NOT_FOUND", `Profile '${name}' not found`, { format })
             }
-            if (key === "pat") {
-              delete profiles[name].username
-              delete profiles[name].password
-            }
-            if (key === "username" || key === "password") {
-              delete profiles[name].pat
-            }
-            data.profiles = profiles
-            saveFullFile(data)
             logOperation("profile update", { ok: true })
             success({ message: `Profile '${name}' updated successfully` }, { format })
           } catch (err) {
@@ -538,40 +549,47 @@ export function registerProfileCommand(cli: Argv<GlobalArgs>): void {
         (argv) => {
           const format = argv.format
           try {
-            const data = loadFullFile()
-            const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
             const name = argv.name as string
-            if (!profiles[name]) {
+            if (!loadProfiles()[name]) {
               return error("PROFILE_NOT_FOUND", `Profile '${name}' not found`, { format })
             }
-            // The [oauth.<id>] section this profile points at, before the row goes.
-            const pointer = profiles[name]?.oauth
-            const oauthId = typeof pointer === "string" && pointer.length > 0 ? pointer : undefined
-            delete profiles[name]
-            data.profiles = profiles
-            // Drop the token section too, but ONLY when this was its last
-            // reference. A login shared across several profiles (robert_0..robert_3
-            // all pointing at [oauth.robert]) must survive deleting one of them —
-            // removing the section would sign the siblings out. Leaving an
-            // unreferenced one behind is the other failure: its access/refresh
-            // token stays readable on disk after the user thinks it is gone, and
-            // it is only swept on the NEXT run by pruneOrphanOAuthSections.
-            // Deleting a credential should take effect immediately.
-            const oauth = (data.oauth ?? {}) as Record<string, unknown>
-            const stillShared = Object.values(profiles).some((p) => p?.oauth === oauthId)
-            const tokenRemoved = oauthId !== undefined && oauthId in oauth && !stillShared
-            if (tokenRemoved) {
-              delete oauth[oauthId!]
-              // Don't leave a bare `[oauth]` header behind once the last one goes.
-              if (Object.keys(oauth).length === 0) delete data.oauth
-              else data.oauth = oauth
+            let missing = false
+            let oauthId: string | undefined
+            let stillShared = false
+            let tokenRemoved = false
+            mutateProfilesFile((data) => {
+              const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
+              if (!profiles[name]) {
+                missing = true
+                return undefined
+              }
+              // The [oauth.<id>] section this profile points at, before the row goes.
+              const pointer = profiles[name]?.oauth
+              oauthId = typeof pointer === "string" && pointer.length > 0 ? pointer : undefined
+              delete profiles[name]
+              data.profiles = profiles
+              // Drop the token section too, but ONLY when this was its last
+              // reference. A login shared across several profiles (robert_0..robert_3
+              // all pointing at [oauth.robert]) must survive deleting one of them —
+              // removing the section would sign the siblings out.
+              const oauth = (data.oauth ?? {}) as Record<string, unknown>
+              stillShared = Object.values(profiles).some((p) => p?.oauth === oauthId)
+              tokenRemoved = oauthId !== undefined && oauthId in oauth && !stillShared
+              if (tokenRemoved) {
+                delete oauth[oauthId!]
+                if (Object.keys(oauth).length === 0) delete data.oauth
+                if (Object.keys(oauth).length > 0) data.oauth = oauth
+              }
+              if (data.default_profile === name) {
+                const remaining = Object.keys(profiles)
+                if (remaining.length > 0) data.default_profile = remaining[0]
+                if (remaining.length === 0) delete data.default_profile
+              }
+              return data
+            })
+            if (missing) {
+              return error("PROFILE_NOT_FOUND", `Profile '${name}' not found`, { format })
             }
-            if (data.default_profile === name) {
-              const remaining = Object.keys(profiles)
-              if (remaining.length > 0) data.default_profile = remaining[0]
-              else delete data.default_profile
-            }
-            saveFullFile(data)
             logOperation("profile delete", { ok: true })
             success(
               {
@@ -597,14 +615,23 @@ export function registerProfileCommand(cli: Argv<GlobalArgs>): void {
         (argv) => {
           const format = argv.format
           try {
-            const data = loadFullFile()
-            const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
             const name = argv.name as string
-            if (!profiles[name]) {
+            if (!loadProfiles()[name]) {
               return error("PROFILE_NOT_FOUND", `Profile '${name}' not found`, { format })
             }
-            data.default_profile = name
-            saveFullFile(data)
+            let missing = false
+            mutateProfilesFile((data) => {
+              const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
+              if (!profiles[name]) {
+                missing = true
+                return undefined
+              }
+              data.default_profile = name
+              return data
+            })
+            if (missing) {
+              return error("PROFILE_NOT_FOUND", `Profile '${name}' not found`, { format })
+            }
             logOperation("profile use", { ok: true })
             success({ message: `Profile '${name}' set as default` }, { format })
           } catch (err) {
