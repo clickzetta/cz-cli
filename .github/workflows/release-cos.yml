@@ -388,8 +388,8 @@ jobs:
         run: ./script/package "${{ steps.version.outputs.value }}"
 
       # Named cz-cli-vscode-<version>.vsix. Safe alongside the binary archives
-      # despite the shared `cz-cli-` prefix: publish-npm and publish-cos both
-      # download `--pattern "cz-cli-*"`, but scripts/prepare-release-assets.mjs
+      # despite the shared `cz-cli-` prefix: publish-cos downloads
+      # `--pattern "cz-cli-*"`, but scripts/prepare-release-assets.mjs
       # only consumes names ending in .zip/.tar.gz, so the .vsix is ignored.
       - name: Attach vsix to release
         env:
@@ -409,39 +409,6 @@ jobs:
           path: sdks/cz-vscode/dist/*.vsix
           if-no-files-found: error
           retention-days: 30
-
-  publish-npm:
-    needs: [resolve-release, build]
-    if: |
-      !cancelled() &&
-      needs.resolve-release.result == 'success' &&
-      needs.build.result == 'success' &&
-      needs.resolve-release.outputs.is_stable == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22.23.4"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Download release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p release-assets artifacts
-          gh release download "${{ needs.resolve-release.outputs.tag }}" \
-            --pattern "cz-cli-*" \
-            --dir release-assets \
-            --repo "${{ github.repository }}"
-          node scripts/prepare-release-assets.mjs release-assets artifacts
-
-      - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          scripts/npm-publish.sh "${{ needs.resolve-release.outputs.version }}" artifacts
 
   publish-cos:
     concurrency:
@@ -509,7 +476,7 @@ jobs:
           bun run scripts/cos-release.mjs "${ARGS[@]}"
 
   finalize-release:
-    needs: [resolve-release, build, publish-npm, publish-cos]
+    needs: [resolve-release, build, publish-cos]
     if: |
       always() &&
       needs.resolve-release.outputs.is_stable == 'true' &&
