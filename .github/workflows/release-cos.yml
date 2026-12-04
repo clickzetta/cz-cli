@@ -492,20 +492,27 @@ jobs:
             --latest \
             --repo "${{ github.repository }}"
 
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.4"
+
       - name: Notify Feishu group
         if: success()
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COS_RESULT: ${{ needs.publish-cos.result }}
+          NPM_RESULT: ${{ needs.publish-npm.result }}
+          VERSION: ${{ needs.resolve-release.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          VERSION="${{ needs.resolve-release.outputs.tag }}"
-          REPO="${{ github.repository }}"
-          URL="https://github.com/${REPO}/releases/tag/${VERSION}"
-          NOTES=$(gh release view "${VERSION}" --repo "${REPO}" --json body -q .body 2>/dev/null || echo "")
-          TEXT="cz-cli ${VERSION} 已发布 🚀
-          安装/更新: curl -fsSL https://cz-cli.ai/install.sh | sh
-          ${NOTES}
-          详情: ${URL}"
+          NOTES=""
+          if [ "$COS_RESULT" = "success" ] && [ "$NPM_RESULT" = "success" ]; then
+            NOTES=$(gh release view "$VERSION" --repo "$REPO" --json body -q .body 2>/dev/null || true)
+          fi
+          TEXT=$(node scripts/stable-announcement.mjs <<< "$NOTES")
           curl -sSf -X POST "$FEISHU_WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -d "$(jq -nc --arg text "$TEXT" '{msg_type:"text",content:{text:$text}}')"
