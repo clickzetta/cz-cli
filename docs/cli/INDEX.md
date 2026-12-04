@@ -20,3 +20,4 @@
 - [Task scheduling](task-scheduling.md): schedule activation modes and preservation.
 - [Realtime CDC](cdc.md): MySQL/PG mirrors and merges, preview/save, table additions and lifecycle.
 - [Task content](task-content.md) covers script saves and runtime parameters.
+- [Studio tasks](studio-tasks.md): current behavior, implemented locally; Elasticsearch to Lakehouse single-table setup.
