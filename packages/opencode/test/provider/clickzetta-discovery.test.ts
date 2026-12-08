@@ -92,6 +92,10 @@ describe("clickzettaModelProtocol", () => {
     expect(clickzettaModelProtocol("anthropic/claude-sonnet-5.5", both)).toBe("anthropic")
   })
 
+  test("a Claude model only the default list names keeps chat completions", () => {
+    expect(clickzettaModelProtocol("anthropic/claude-sonnet-5.5", chatOnly)).toBe("chat")
+  })
+
   test("another model on both lists keeps chat completions", () => {
     expect(clickzettaModelProtocol("qwen/qwen3.6-flash", both)).toBe("chat")
   })
