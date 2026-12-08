@@ -1,5 +1,9 @@
 export function normalizeClickzettaGatewayUrl(url: string) {
-  const trimmed = url.replace(/\/+$/, "")
+  // A scan from the end in place of /\/+$/, which backtracks polynomially on a
+  // long run of slashes that is not at the end (CodeQL js/polynomial-redos).
+  let end = url.length
+  while (end > 0 && url[end - 1] === "/") end--
+  const trimmed = url.slice(0, end)
   if (/\/gateway\/v\d+$/.test(trimmed)) return trimmed
   if (/\/gateway$/.test(trimmed)) return `${trimmed}/v1`
 
