@@ -3,7 +3,14 @@
 // every clickzetta gateway provider and merges the result into Provider.list().
 import { describe, expect, test } from "bun:test"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { clickzettaModelsUrl, buildClickzettaModel, CLICKZETTA_FALLBACK_MODELS } from "@/provider/provider"
+import {
+  clickzettaModelsUrl,
+  buildClickzettaModel,
+  CLICKZETTA_FALLBACK_MODELS,
+  clickzettaModelIDs,
+  clickzettaModelProtocol,
+  clickzettaProtocolOf,
+} from "@/provider/provider"
 
 describe("clickzettaModelsUrl", () => {
   test("appends /models to the normalized runtime base", () => {
@@ -57,6 +64,77 @@ describe("buildClickzettaModel", () => {
     expect(m.cost).toEqual({ input: 0, output: 0, cache: { read: 0, write: 0 } })
     expect(m.capabilities.toolcall).toBe(true)
     expect(m.status).toBe("active")
+  })
+
+  test("names the protocol's native SDK as api.npm, which clickzettaProtocolOf reads back", () => {
+    const npm = "file:///abs/clickzetta-ai-gateway.js"
+    for (const protocol of ["chat", "responses", "anthropic", "gemini"] as const) {
+      const m = buildClickzettaModel(providerID, "vendor/model", "https://gw", npm, protocol)
+      expect(clickzettaProtocolOf(m.api.npm)).toBe(protocol)
+    }
+    expect(buildClickzettaModel(providerID, "vendor/model", "https://gw", npm, "anthropic").api.npm).toBe(
+      "@ai-sdk/anthropic",
+    )
+  })
+})
+
+describe("clickzettaModelProtocol", () => {
+  const both = { chat: true, anthropic: true }
+  const chatOnly = { chat: true, anthropic: false }
+  const anthropicOnly = { chat: false, anthropic: true }
+
+  test("a model only the Anthropic list names is asked on Messages", () => {
+    expect(clickzettaModelProtocol("anthropic/claude-haiku-4.5", anthropicOnly)).toBe("anthropic")
+    expect(clickzettaModelProtocol("acme/house-model", anthropicOnly)).toBe("anthropic")
+  })
+
+  test("a Claude model on both lists is asked on Messages", () => {
+    expect(clickzettaModelProtocol("anthropic/claude-sonnet-5.5", both)).toBe("anthropic")
+  })
+
+  test("another model on both lists keeps chat completions", () => {
+    expect(clickzettaModelProtocol("qwen/qwen3.6-flash", both)).toBe("chat")
+  })
+
+  test("Google's Gemini models are asked on generateContent", () => {
+    expect(clickzettaModelProtocol("google/gemini-4-neon", chatOnly)).toBe("gemini")
+    expect(clickzettaModelProtocol("google/gemma-4", chatOnly)).toBe("chat")
+  })
+
+  test("OpenAI's models are asked on Responses", () => {
+    expect(clickzettaModelProtocol("openai/gpt-6.2-sol", chatOnly)).toBe("responses")
+  })
+
+  test("every other model keeps chat completions", () => {
+    expect(clickzettaModelProtocol("deepseek/deepseek-flash", chatOnly)).toBe("chat")
+    expect(clickzettaModelProtocol("gpt-5.5", chatOnly)).toBe("chat")
+  })
+})
+
+describe("clickzettaModelIDs", () => {
+  test("asks with the Bearer key and the extra headers, and reads the ids", async () => {
+    const seen: Array<string | null> = []
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        seen.push(request.headers.get("authorization"), request.headers.get("anthropic-version"))
+        return Response.json({ data: [{ id: "anthropic/claude-haiku-4.5" }, { id: 7 }, {}] })
+      },
+    })
+    const ids = await clickzettaModelIDs(`http://127.0.0.1:${server.port}/gateway/v1`, "k", {
+      "anthropic-version": "2023-06-01",
+    })
+    server.stop(true)
+    expect(ids).toEqual(["anthropic/claude-haiku-4.5"])
+    expect(seen).toEqual(["Bearer k", "2023-06-01"])
+  })
+
+  test("an error response or an unreachable gateway yields no ids", async () => {
+    const server = Bun.serve({ port: 0, fetch: () => new Response("nope", { status: 401 }) })
+    const refused = await clickzettaModelIDs(`http://127.0.0.1:${server.port}/gateway/v1`, "k", {})
+    server.stop(true)
+    expect(refused).toEqual([])
+    expect(await clickzettaModelIDs(`http://127.0.0.1:${server.port}/gateway/v1`, "k", {})).toEqual([])
   })
 })
 

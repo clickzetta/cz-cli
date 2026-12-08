@@ -7,3 +7,12 @@ export function normalizeClickzettaGatewayUrl(url: string) {
   if (version) return `${trimmed.slice(0, -version[0].length)}/gateway/v${version[1]}`
   return `${trimmed}/gateway/v1`
 }
+
+/**
+ * The gateway's Gemini base. Gemini requests are routed by the `/v1beta/models/`
+ * prefix (llm-gateway GeminiModelPath), not under the `/vN` base the other
+ * protocols share, so the version segment is replaced.
+ */
+export function clickzettaGeminiUrl(url: string) {
+  return normalizeClickzettaGatewayUrl(url).replace(/\/v\d+$/, "/v1beta")
+}

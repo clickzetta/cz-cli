@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { normalizeClickzettaGatewayUrl } from "../src/url"
+import { clickzettaGeminiUrl, normalizeClickzettaGatewayUrl } from "../src/url"
 
 describe("normalizeClickzettaGatewayUrl", () => {
   test("adds the gateway API path to a service root", () => {
@@ -23,6 +23,18 @@ describe("normalizeClickzettaGatewayUrl", () => {
   test("repairs a legacy root version path", () => {
     expect(normalizeClickzettaGatewayUrl("https://aimesh.example.com/v1")).toBe(
       "https://aimesh.example.com/gateway/v1",
+    )
+  })
+})
+
+describe("clickzettaGeminiUrl", () => {
+  test("derives the Gemini base from a service root", () => {
+    expect(clickzettaGeminiUrl("https://aimesh.example.com/")).toBe("https://aimesh.example.com/gateway/v1beta")
+  })
+
+  test("replaces the version of a normalized gateway path", () => {
+    expect(clickzettaGeminiUrl("https://aimesh.example.com/gateway/v1")).toBe(
+      "https://aimesh.example.com/gateway/v1beta",
     )
   })
 })

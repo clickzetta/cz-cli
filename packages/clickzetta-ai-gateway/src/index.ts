@@ -1,3 +1,6 @@
+import { createAnthropic } from "@ai-sdk/anthropic"
+import { createGoogleGenerativeAI } from "@ai-sdk/google"
+import { createOpenAI } from "@ai-sdk/openai"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import type {
   OpenAICompatibleProvider,
@@ -12,16 +15,19 @@ import type {
   SharedV3Headers,
   SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
-import { rewriteClickzettaGatewayError } from "./gateway-error"
+import { parseGatewayBody, rewriteClickzettaGatewayError } from "./gateway-error"
 import { parseClickzettaQuota, type ClickzettaQuota } from "./quota"
-import { normalizeClickzettaGatewayUrl } from "./url"
+import { clickzettaGeminiUrl, normalizeClickzettaGatewayUrl } from "./url"
 
 /**
- * @clickzetta/ai-gateway — a thin shell over @ai-sdk/openai-compatible for the
+ * @clickzetta/ai-gateway — a thin shell over the AI SDK providers for the
  * ClickZetta AI gateway.
  *
- * ClickZetta speaks the OpenAI-compatible wire protocol, so the base SDK does
- * all the real work. This shell adds two behaviours:
+ * The gateway is a pass-through for four wire protocols, and each model is
+ * served on the ones its endpoints are configured for: OpenAI chat completions,
+ * OpenAI Responses, Anthropic Messages and Gemini generateContent. `protocol`
+ * picks which one this provider's language models speak, and the matching AI SDK
+ * provider does all the real work. This shell adds three behaviours:
  *
  *  - when the gateway returns a billing / quota error, the raw APICallError is
  *    rewritten into an actionable, user-facing message and marked non-retryable —
@@ -33,6 +39,9 @@ import { normalizeClickzettaGatewayUrl } from "./url"
  *    "finish" part for doStream, which is where per-step metadata is read. From
  *    there opencode carries it onto the step-finish part and the sidebar reads it
  *    off its own state store. See quota.ts.
+ *  - a Responses or Gemini request the gateway has no endpoint for
+ *    (GATEWAY_NO_UPSTREAM_CANDIDATES) is sent again as chat completions, which
+ *    every model the default `/models` list names is served on.
  *
  * Everything else (model listing, streaming, tool calls, prompt caching) passes
  * straight through.
@@ -106,6 +115,16 @@ function mapThrown(error: unknown): unknown {
   return suppressQuotaRetry(rewriteApiCallError(error))
 }
 
+/**
+ * The gateway's answer for a model with no endpoint on the protocol it was asked
+ * on, e.g. `protocol=gemini` for a model configured for `open_ai` only. Nothing
+ * has reached an upstream yet, so asking again on another protocol is safe.
+ */
+function unservedProtocol(error: unknown) {
+  if (!APICallError.isInstance(error)) return false
+  return (errorCode(error) ?? parseGatewayBody(error.responseBody).code) === "GATEWAY_NO_UPSTREAM_CANDIDATES"
+}
+
 const CLICKZETTA_CACHE_CONTROL_MODELS = new Set(["qwen/qwen3.6-plus"])
 
 export function applyClickzettaPromptCaching(prompt: LanguageModelV3CallOptions["prompt"], modelId: string) {
@@ -168,8 +187,11 @@ function withQuota(
  * Wrap a LanguageModelV3 so doGenerate/doStream errors run through the rewriter.
  * Delegates every other member to the underlying model via prototype so future
  * SDK additions keep working without changes here.
+ *
+ * `fallback` is the chat-completions model to ask when the gateway has no
+ * endpoint for `model`'s protocol (see unservedProtocol).
  */
-function wrapModel(model: LanguageModelV3, modelId: string): LanguageModelV3 {
+function wrapModel(model: LanguageModelV3, modelId: string, fallback?: LanguageModelV3): LanguageModelV3 {
   const doGenerate = async (options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> => {
     try {
       const result = await model.doGenerate(withClickzettaPromptCaching(options, modelId))
@@ -179,6 +201,7 @@ function wrapModel(model: LanguageModelV3, modelId: string): LanguageModelV3 {
       // wrapper has nothing to add to stays byte-identical.
       return providerMetadata === result.providerMetadata ? result : { ...result, providerMetadata }
     } catch (error) {
+      if (fallback && unservedProtocol(error)) return wrapModel(fallback, modelId).doGenerate(options)
       throw mapThrown(error)
     }
   }
@@ -188,6 +211,7 @@ function wrapModel(model: LanguageModelV3, modelId: string): LanguageModelV3 {
     try {
       result = await model.doStream(withClickzettaPromptCaching(options, modelId))
     } catch (error) {
+      if (fallback && unservedProtocol(error)) return wrapModel(fallback, modelId).doStream(options)
       throw mapThrown(error)
     }
     // Headers are already available here — they arrive before the body — but the quota is
@@ -236,23 +260,44 @@ function wrapModel(model: LanguageModelV3, modelId: string): LanguageModelV3 {
  */
 export const wrapModelForTest = wrapModel
 
-export type ClickzettaProviderSettings = OpenAICompatibleProviderSettings
+/**
+ * The gateway's wire protocols. opencode's discovery picks one per model and
+ * records it as the model's native SDK package, which is what ProviderTransform
+ * shapes the request for (see clickzettaModelProtocol in opencode's provider.ts).
+ */
+export type ClickzettaProtocol = "chat" | "responses" | "anthropic" | "gemini"
+
+export type ClickzettaProviderSettings = OpenAICompatibleProviderSettings & {
+  /** The protocol language models speak. Chat completions when omitted. */
+  protocol?: ClickzettaProtocol
+}
 
 /**
  * Create a ClickZetta AI-gateway provider. Drop-in replacement for
  * `createOpenAICompatible` — same settings, same returned shape — plus gateway
- * billing/quota error rewriting on every language model it hands out.
+ * billing/quota error rewriting on every language model it hands out, which
+ * speak `protocol`.
  */
 export function createClickzetta(options: ClickzettaProviderSettings): OpenAICompatibleProvider {
+  const baseURL = normalizeClickzettaGatewayUrl(options.baseURL)
   const base = createOpenAICompatible({
     ...options,
-    baseURL: normalizeClickzettaGatewayUrl(options.baseURL),
+    baseURL,
   })
+  const native = protocolLanguageModel(options, baseURL)
 
   // No endpoint/key attribution here: the quota rides the assistant message that
   // reported it, and that message already names the provider it was served by — so the
   // sidebar matches on providerID rather than on a credential the provider had to carry.
-  const languageModel = (modelId: string): LanguageModelV3 => wrapModel(base.languageModel(modelId), modelId)
+  const languageModel = (modelId: string): LanguageModelV3 => {
+    if (!native) return wrapModel(base.languageModel(modelId), modelId)
+    // Anthropic is picked only for a model the anthropic `/models` list names, so a
+    // refusal there is the error to show. Responses and Gemini are picked by vendor,
+    // with no list confirming the gateway serves the model on them, so chat
+    // completions back them up.
+    const fallback = options.protocol === "anthropic" ? undefined : base.languageModel(modelId)
+    return wrapModel(native(modelId), modelId, fallback)
+  }
 
   const provider = ((modelId: string) => languageModel(modelId)) as OpenAICompatibleProvider
   provider.languageModel = languageModel
@@ -262,6 +307,52 @@ export function createClickzetta(options: ClickzettaProviderSettings): OpenAICom
   provider.textEmbeddingModel = base.textEmbeddingModel.bind(base)
   provider.imageModel = base.imageModel.bind(base)
   return provider
+}
+
+/**
+ * The language-model factory of the AI SDK provider for `options.protocol`,
+ * pointed at the gateway. Undefined for chat completions, which the
+ * openai-compatible base already speaks.
+ *
+ * The native providers are created without `name`: it would rename the key their
+ * provider options and metadata are read from, while ProviderTransform writes them
+ * under the SDK's own key ("anthropic", "openai", "google").
+ */
+function protocolLanguageModel(
+  options: ClickzettaProviderSettings,
+  baseURL: string,
+): ((modelId: string) => LanguageModelV3) | undefined {
+  if (options.protocol === "anthropic") {
+    // Bearer auth, the gateway's documented header, in place of x-api-key.
+    const anthropic = createAnthropic({
+      baseURL,
+      authToken: options.apiKey,
+      headers: options.headers,
+      fetch: options.fetch,
+    })
+    return (modelId) => anthropic.languageModel(modelId)
+  }
+  if (options.protocol === "responses") {
+    const openai = createOpenAI({ baseURL, apiKey: options.apiKey, headers: options.headers, fetch: options.fetch })
+    return (modelId) => openai.responses(modelId)
+  }
+  if (options.protocol === "gemini") {
+    const google = createGoogleGenerativeAI({
+      baseURL: clickzettaGeminiUrl(baseURL),
+      apiKey: options.apiKey,
+      // The gateway authenticates on Authorization alone and forwards other
+      // headers upstream: an x-goog-api-key carrying the virtual key reaches the
+      // vendor, which rejects it (401 token_invalid). Undefined drops the header
+      // the SDK sets by default.
+      headers: { ...options.headers, Authorization: `Bearer ${options.apiKey}`, "x-goog-api-key": undefined },
+      fetch: options.fetch,
+    })
+    // The SDK asks `${baseURL}/${id}` for an id with a slash, and
+    // `${baseURL}/models/${id}` otherwise. Gateway ids are vendor-prefixed
+    // (google/gemini-4-neon) and the gateway routes on /v1beta/models/.
+    return (modelId) => google.languageModel(`models/${modelId}`)
+  }
+  return undefined
 }
 
 export { createClickzetta as createOpenAICompatible }

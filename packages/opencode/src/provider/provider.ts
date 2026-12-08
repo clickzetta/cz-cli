@@ -1617,23 +1617,24 @@ export const layer = Layer.effect(
               // the file:// specifier for the private, unpublished package. A bare
               // package name would hit the Npm.add() registry path and fail.
               const npm = cfg.provider![id]!.npm as string
-              try {
-                const response = await fetch(clickzettaModelsUrl(baseURL), {
-                  method: "GET",
-                  headers: { Authorization: `Bearer ${apiKey}` },
+              clickzettaGatewayNpm.set(provider, npm)
+              // The gateway lists a protocol's models: `anthropic-version` asks for the
+              // Anthropic ones, which include the Claude models no other protocol
+              // serves. Each list is asked on its own, and a failed one costs only its
+              // own models: a blocked or flaky gateway leaves the provider reachable
+              // through the fallback below instead of deleted.
+              const [chat, anthropic] = await Promise.all([
+                clickzettaModelIDs(baseURL, apiKey, {}),
+                clickzettaModelIDs(baseURL, apiKey, { "anthropic-version": "2023-06-01" }),
+              ])
+              for (const modelID of new Set([...chat, ...anthropic])) {
+                if (provider.models[modelID]) continue
+                const protocol = clickzettaModelProtocol(modelID, {
+                  chat: chat.includes(modelID),
+                  anthropic: anthropic.includes(modelID),
                 })
-                // A non-OK response is not fatal: the fallback below still runs, so a
-                // blocked or flaky gateway leaves the provider reachable instead of
-                // deleted.
-                if (response.ok) {
-                  const body = (await response.json()) as { data?: Array<{ id?: unknown }> }
-                  for (const entry of body.data ?? []) {
-                    const modelID = typeof entry?.id === "string" ? entry.id : undefined
-                    if (!modelID || provider.models[modelID]) continue
-                    provider.models[modelID] = buildClickzettaModel(providerID, modelID, baseURL, npm)
-                  }
-                }
-              } catch (e) {}
+                provider.models[modelID] = buildClickzettaModel(providerID, modelID, baseURL, npm, protocol)
+              }
               // Keep the provider alive when discovery produced nothing. Only ever
               // a substitute for an empty table — never merged alongside
               // discovered models, so a working gateway never sees these ids.
@@ -1807,7 +1808,16 @@ export const layer = Layer.effect(
           return wrapSSE(res, chunkTimeout, chunkAbortCtl)
         }
 
-        const bundledLoader = BUNDLED_PROVIDERS[model.api.npm]
+        //======================== cz-cli change ========================
+        // A ClickZetta gateway model names its protocol's native SDK in api.npm, so
+        // ProviderTransform shapes the request for that protocol. The SDK that sends
+        // it is still the gateway package (see clickzettaGatewayNpm), told which
+        // protocol to speak. Upstream loads model.api.npm in the three places sdkNpm
+        // is used below.
+        const clickzettaNpm = clickzettaGatewayNpm.get(provider)
+        if (clickzettaNpm) options["protocol"] = clickzettaProtocolOf(model.api.npm)
+        const sdkNpm = clickzettaNpm ?? model.api.npm
+        const bundledLoader = BUNDLED_PROVIDERS[sdkNpm]
         if (bundledLoader) {
           const factory = await bundledLoader()
           const loaded = factory({
@@ -1819,13 +1829,14 @@ export const layer = Layer.effect(
         }
 
         const installedPath = await (async () => {
-          if (model.api.npm.startsWith("file://")) {
-            return model.api.npm
+          if (sdkNpm.startsWith("file://")) {
+            return sdkNpm
           }
-          const item = await Npm.add(model.api.npm)
-          if (!item.entrypoint) throw new Error(`Package ${model.api.npm} has no import entrypoint`)
+          const item = await Npm.add(sdkNpm)
+          if (!item.entrypoint) throw new Error(`Package ${sdkNpm} has no import entrypoint`)
           return item.entrypoint
         })()
+        //====================== end cz-cli change ======================
 
         // `installedPath` is a local entry path or an existing `file://` URL. Normalize
         // only path inputs so Node on Windows accepts the dynamic import.
@@ -2065,6 +2076,84 @@ export function clickzettaModelsUrl(baseURL: string): string {
 }
 
 /**
+ * The model ids one of the gateway's `/models` lists names, [] when it cannot be
+ * read. The gateway answers with the models of one protocol: OpenAI's (chat
+ * completions and Responses) by default, Anthropic's when `anthropic-version` is
+ * sent (llm-gateway PassThroughForwardingHandler resolveModelsListProtocol).
+ */
+export async function clickzettaModelIDs(
+  baseURL: string,
+  apiKey: string,
+  headers: Record<string, string>,
+): Promise<string[]> {
+  const body = await fetch(clickzettaModelsUrl(baseURL), {
+    method: "GET",
+    headers: { ...headers, Authorization: `Bearer ${apiKey}` },
+  })
+    .then((response) => (response.ok ? (response.json() as Promise<{ data?: Array<{ id?: unknown }> }>) : undefined))
+    .catch(() => undefined)
+  return (body?.data ?? []).flatMap((entry) => (typeof entry?.id === "string" ? [entry.id] : []))
+}
+
+/** The gateway wire protocol a model is asked on (@clickzetta/ai-gateway ClickzettaProtocol). */
+export type ClickzettaProtocol = "chat" | "responses" | "anthropic" | "gemini"
+
+/**
+ * The native AI SDK package a protocol's models name as api.npm. ProviderTransform
+ * keys its per-protocol shaping on api.npm: Anthropic's empty-content filter,
+ * cache_control and thinking variants, the Responses API's store/itemId handling
+ * and reasoning efforts, Gemini's thinkingConfig. Chat completions keep the gateway
+ * package's own npm, as every model did before protocols were told apart.
+ */
+const CLICKZETTA_PROTOCOL_NPM = {
+  responses: "@ai-sdk/openai",
+  anthropic: "@ai-sdk/anthropic",
+  gemini: "@ai-sdk/google",
+} as const
+
+/**
+ * The protocol a gateway model is asked on, from which of the two `/models` lists
+ * name it and its vendor. Follows magpie's per-model API choice
+ * (internal/provider: MessagesFirst, ResponsesFirst, ListedAPIs):
+ *
+ *  - Anthropic Messages for a model only the Anthropic list names, and for a Claude
+ *    model wherever it is named: on chat completions a relay drops cache_control,
+ *    so every turn is billed uncached, and thinking with it.
+ *  - Gemini generateContent for Google's Gemini models, whose thought signatures
+ *    a tool-calling turn must send back and chat completions do not carry.
+ *  - Responses for OpenAI's models, the API they are best asked on.
+ *  - Chat completions for every other model, which the default list names.
+ *
+ * Gemini and Responses are inferred from the vendor, with no list to confirm the
+ * gateway serves the model there; the gateway package asks chat completions when
+ * it answers GATEWAY_NO_UPSTREAM_CANDIDATES.
+ */
+export function clickzettaModelProtocol(
+  modelID: string,
+  listed: { chat: boolean; anthropic: boolean },
+): ClickzettaProtocol {
+  const vendor = modelID.includes("/") ? modelID.slice(0, modelID.indexOf("/")) : ""
+  if (listed.anthropic && (!listed.chat || modelID.toLowerCase().includes("claude"))) return "anthropic"
+  if (vendor === "google" && modelID.toLowerCase().includes("gemini")) return "gemini"
+  if (vendor === "openai") return "responses"
+  return "chat"
+}
+
+/** The protocol a model's api.npm stands for, the inverse of CLICKZETTA_PROTOCOL_NPM. */
+export function clickzettaProtocolOf(npm: string): ClickzettaProtocol {
+  const entry = Object.entries(CLICKZETTA_PROTOCOL_NPM).find(([, value]) => value === npm)
+  return entry ? (entry[0] as ClickzettaProtocol) : "chat"
+}
+
+/**
+ * The gateway package's npm specifier for each ClickZetta provider, set by the
+ * discovery loop. resolveSDK loads it in place of a model's api.npm, which names
+ * the native SDK for ProviderTransform. Keyed by the provider's Info object, so it
+ * lives and dies with the instance state that owns the provider.
+ */
+const clickzettaGatewayNpm = new WeakMap<Info, string>()
+
+/**
  * Context window per gateway model id, longest-matching prefix wins.
  *
  * The gateway's `/v1/models` returns ids and nothing else, so every id used to get
@@ -2174,19 +2263,22 @@ export const CLICKZETTA_FALLBACK_MODELS: readonly string[] = ["deepseek/deepseek
 // "deepseek/deepseek-v4-pro" — the WHOLE string is the modelID (parseModel splits
 // on the first "/", so the full ref stays <entry>/<vendor>/<model> with no double
 // prefix). family is the vendor segment; cost/capabilities get conservative
-// defaults since /v1/models returns only ids.
+// defaults since /v1/models returns only ids. api.npm is the gateway package's npm
+// for chat completions and the native SDK for the other protocols (see
+// CLICKZETTA_PROTOCOL_NPM).
 export function buildClickzettaModel(
   providerID: ProviderV2.ID,
   modelID: string,
   baseURL: string,
   npm: string,
+  protocol: ClickzettaProtocol = "chat",
 ): Model {
   return {
     id: ModelV2.ID.make(modelID),
     providerID,
     name: modelID,
     family: modelID.includes("/") ? modelID.slice(0, modelID.indexOf("/")) : "",
-    api: { id: modelID, url: baseURL, npm },
+    api: { id: modelID, url: baseURL, npm: protocol === "chat" ? npm : CLICKZETTA_PROTOCOL_NPM[protocol] },
     status: "active",
     headers: {},
     options: {},
