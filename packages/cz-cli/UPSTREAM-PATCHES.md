@@ -48,7 +48,7 @@ rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/sche
 - `packages/core/test/global.test.ts` (1 banner)
 - `packages/core/test/model-selection.test.ts` (1 banner)
 - `packages/opencode/src/config/paths.ts` (1 banner)
-- `packages/opencode/src/provider/provider.ts` (2 banners)
+- `packages/opencode/src/provider/provider.ts` (3 banners)
 - `packages/opencode/src/server/routes/instance/httpapi/handlers/instance.ts` (1 banner)
 - `packages/opencode/src/server/routes/instance/httpapi/middleware/error.ts` (2 banners)
 - `packages/opencode/src/session/processor.ts` (1 banner)
@@ -238,15 +238,17 @@ rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/sche
 ### 7. ClickZetta dynamic model discovery in the provider loader
 
 - **File:** `packages/opencode/src/provider/provider.ts`
-- **Marker:** two `//===== cz-cli change =====` banners — one wrapping the discovery
+- **Marker:** three `//===== cz-cli change =====` banners — one wrapping the discovery
   block inside the loader (`isClickzettaProvider` through the fallback seed loop),
-  one wrapping the cz-owned helpers appended after `parseModel`
-  (`clickzettaModelsUrl` through `buildClickzettaModel`, ending before the
-  untouched `export const node = LayerNode.make(...)`).
+  one in `resolveSDK` around the SDK package lookup (`clickzettaNpm` through the
+  `installedPath` block), and one wrapping the cz-owned helpers appended after
+  `parseModel` (`clickzettaModelsUrl` through `buildClickzettaModel`, ending before
+  the untouched `export const node = LayerNode.make(...)`).
 - **Upstream value:** no discovery block in the loader at all, and no
   `clickzetta*` helpers after `parseModel` — a provider's model list comes
   entirely from the models.dev catalog, with nothing filled in for a private
-  gateway.
+  gateway. `resolveSDK` loads `model.api.npm` directly in the bundled-loader lookup,
+  the `file://` check and `Npm.add`.
 - **What/why:** ClickZetta is a private gateway, so its models aren't in the
   models.dev catalog. Discovers them at runtime from the gateway's OpenAI-compatible
   `GET {baseURL}/v1/models`, matched on the provider's npm (the file:// specifier the
@@ -254,6 +256,16 @@ rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/sche
   rewriteProviders/shouldRewriteProvider), not its URL. A provider left with zero
   models after discovery is seeded from `CLICKZETTA_FALLBACK_MODELS` rather than left
   empty.
+  The gateway answers `/models` with one protocol's models: OpenAI's by default and
+  Anthropic's when `anthropic-version` is sent, which is the only list that names the
+  Claude models. Both lists are fetched and merged, and each model gets a protocol
+  (`clickzettaModelProtocol`, after magpie's per-model API choice): Anthropic Messages
+  for Claude and Anthropic-only models, Gemini generateContent for `google/gemini*`,
+  OpenAI Responses for `openai/*`, chat completions for the rest. The protocol is
+  recorded as the model's `api.npm` (`@ai-sdk/anthropic`, `@ai-sdk/google`,
+  `@ai-sdk/openai`) so `ProviderTransform` shapes the request for it. The
+  `resolveSDK` banner still loads the gateway package for those models
+  (`clickzettaGatewayNpm`) and passes the protocol as its `protocol` option.
 - **Why intrusive (no hook):** discovery has to run inside the same loader pass that
   merges config providers and applies `isProviderAllowed`, mirroring the built-in
   gitlab discoverModels precedent; there is no plugin seam that runs before models
@@ -262,8 +274,10 @@ rg -n "cz-cli change" packages/core packages/opencode packages/tui packages/sche
   this ledger) — exactly the gap this ledger exists to catch, per entry 4's history
   note. Banner added; no behavior change.
 - **Verify:** `packages/opencode/test/provider/clickzetta-discovery.test.ts` and
-  `clickzetta-context-limit.test.ts` cover discovery and the context-window table;
-  both must stay green after a re-baseline.
+  `clickzetta-context-limit.test.ts` cover discovery and the context-window table, and
+  `clickzetta-protocols.test.ts` runs discovery and `getLanguage` against a local
+  gateway to pin the path each protocol is sent to. All must stay green after a
+  re-baseline.
 
 ### 8. Drop the cached global config on instance dispose
 

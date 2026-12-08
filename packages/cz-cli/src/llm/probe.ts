@@ -125,6 +125,28 @@ export function buildLlmProbeRequest(provider: string, baseUrl: string | undefin
 
   const normalized = normalizeLlmBaseUrl(provider, baseUrl)
   if (!normalized) return undefined
+  // The ClickZetta gateway serves Claude models on Anthropic Messages only (chat
+  // completions answers GATEWAY_NO_UPSTREAM_CANDIDATES), the protocol opencode's
+  // discovery asks them on (provider.ts clickzettaModelProtocol). The gateway
+  // authenticates with the Bearer virtual key on this path too.
+  if (provider === "clickzetta" && probeModel.toLowerCase().includes("claude")) {
+    return {
+      url: normalized + "/messages",
+      method: "POST",
+      kind: "chat.completions",
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({
+        model: probeModel,
+        max_tokens: 1,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    }
+  }
   return {
     url: normalized + "/chat/completions",
     method: "POST",
