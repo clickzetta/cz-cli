@@ -2117,8 +2117,10 @@ const CLICKZETTA_PROTOCOL_NPM = {
  * (internal/provider: MessagesFirst, ResponsesFirst, ListedAPIs):
  *
  *  - Anthropic Messages for a model only the Anthropic list names, and for a Claude
- *    model wherever it is named: on chat completions a relay drops cache_control,
- *    so every turn is billed uncached, and thinking with it.
+ *    model the Anthropic list names even when the default list names it too: on chat
+ *    completions a relay drops cache_control, so every turn is billed uncached, and
+ *    thinking with it. A Claude model only the default list names keeps chat
+ *    completions, the one protocol the gateway reported for it.
  *  - Gemini generateContent for Google's Gemini models, whose thought signatures
  *    a tool-calling turn must send back and chat completions do not carry.
  *  - Responses for OpenAI's models, the API they are best asked on.

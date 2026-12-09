@@ -22,6 +22,12 @@ export function normalizeLlmBaseUrl(provider: string, url: string | undefined) {
  *
  * Asking the catalog first makes the verdicts agree — the probe uses a model the
  * gateway just said it has, which is exactly the set the TUI's picker is built from.
+ * The TUI's catalog merges two lists (opencode provider.ts clickzettaModelIDs): the
+ * default `/models` list names OpenAI-protocol models, and the list asked with
+ * `anthropic-version` names the Claude models. A key served only Claude leaves the
+ * default list empty, so the Anthropic list is asked next. Only a Claude id is taken
+ * from it, because that is the id buildLlmProbeRequest sends to `/messages`, the one
+ * protocol such a key is served on.
  * Best-effort: any failure returns undefined and the caller keeps the old default, so
  * the diagnostic never gets worse than before. The URL is built from the same
  * normalizer every other reader uses; opencode's discovery loop carries its own copy
@@ -31,18 +37,21 @@ export function normalizeLlmBaseUrl(provider: string, url: string | undefined) {
 export async function firstClickzettaModel(baseUrl: string | undefined, apiKey: string): Promise<string | undefined> {
   const base = normalizeLlmBaseUrl("clickzetta", baseUrl)
   if (!base) return undefined
-  try {
-    const response = await fetch(`${base}/models`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${apiKey}` },
-    })
-    if (!response.ok) return undefined
-    const body = (await response.json()) as { data?: Array<{ id?: unknown }> }
-    for (const entry of body.data ?? []) if (typeof entry?.id === "string") return entry.id
-    return undefined
-  } catch {
-    return undefined
-  }
+  const openai = await listClickzettaModels(base, apiKey, {})
+  if (openai[0]) return openai[0]
+  const anthropic = await listClickzettaModels(base, apiKey, { "anthropic-version": "2023-06-01" })
+  return anthropic.find((id) => id.toLowerCase().includes("claude"))
+}
+
+/** The model ids one of the gateway's `/models` lists names, [] when it cannot be read. */
+async function listClickzettaModels(base: string, apiKey: string, headers: Record<string, string>) {
+  const body = await fetch(`${base}/models`, {
+    method: "GET",
+    headers: { ...headers, Authorization: `Bearer ${apiKey}` },
+  })
+    .then((response) => (response.ok ? (response.json() as Promise<{ data?: Array<{ id?: unknown }> }>) : undefined))
+    .catch(() => undefined)
+  return (body?.data ?? []).flatMap((entry) => (typeof entry?.id === "string" ? [entry.id] : []))
 }
 
 export interface LlmProbe {
