@@ -3,11 +3,13 @@
 The [release-cos workflow](../../.github/workflows/release-cos.yml) builds and distributes Nightly prereleases and Stable releases.
 
 Before either channel is updated, the workflow's lineage guard reads the current
-version from `cz-cli.ai`. If that host is unavailable, the guard falls back to the
-highest Git tag for the same channel and logs a warning. The release workflow
-checks out all tags for this check. The fallback keeps a failed channel host from
-blocking releases while still comparing the incoming opencode baseline against
-the newest release recorded in Git.
+version from `cz-cli.ai`. If that host is unavailable, the guard queries GitHub
+Releases and logs a warning. It selects the highest published, non-draft release
+from the same channel whose version is lower than the incoming version, across
+all result pages. The incoming release tag already exists when a tag-triggered
+workflow runs, so local tags cannot establish which version was published.
+The release workflow checks out all tags to read each version's opencode baseline.
+If GitHub cannot provide a prior release, the guard fails.
 
 ## Nightly
 

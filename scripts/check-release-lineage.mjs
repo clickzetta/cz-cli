@@ -34,11 +34,13 @@
 import { readFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 
 const CHANNEL_API = {
   stable: "https://cz-cli.ai/api/stable",
   nightly: "https://cz-cli.ai/api/nightly",
 }
+const GITHUB_API = process.env.GITHUB_API_URL ?? "https://api.github.com"
 
 const DEV_VERSION_RE = /^dev-v(\d+)\.(\d+)\.(\d+)\.([0-9A-Za-z.-]+)$/
 const SEMVER_VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)([-+][\w.-]+)?$/
@@ -179,48 +181,82 @@ function baselineAtTag(tag) {
  * A 404 means nothing has been promoted there yet — there is no pointer to take,
  * so the guard has nothing to protect and the release proceeds.
  */
-async function publishedVersion(channel) {
+export async function publishedVersion(channel, incoming, request = fetch) {
   const url = CHANNEL_API[channel]
   if (!url) throw new GuardError(`Unknown channel: ${channel}`)
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) })
+    const response = await request(url, { signal: AbortSignal.timeout(15_000) })
     if (response.status === 404) return undefined
     if (!response.ok) throw new GuardError(`Failed to read ${channel} channel (${response.status})`)
     const payload = await response.json()
     if (!payload?.version) return undefined
     return payload.version
   } catch (error) {
-    // release-cos checks out with fetch-depth: 0, so every published tag is
-    // available. If the channel host is unreachable or serves a bad response,
-    // compare against the highest tag of the same channel instead of blocking
-    // every release. A tag whose artifacts failed to promote can only make the
-    // guard stricter, never let an older opencode baseline take a newer pointer.
-    const fallback = latestTaggedVersion(channel)
+    // The workflow creates the incoming tag before this check runs. Git tags
+    // therefore cannot distinguish an already-published release from the
+    // release currently being prepared. GitHub Releases only contains published
+    // releases, and the selector excludes the incoming and newer versions.
+    const fallback = await githubPublishedVersion(channel, incoming, request)
     if (!fallback) throw error
     console.error(`warning: ${channel} channel API unavailable (${error instanceof Error ? error.message : error})`)
-    console.error(`warning: comparing against latest ${channel} tag ${fallback}`)
+    console.error(`warning: comparing against latest published ${channel} release ${fallback}`)
     return fallback
   }
 }
 
 /**
- * The highest Git tag for `channel`, used only when the channel API cannot be
- * read. The tag is the version a successful release records, and its opencode
- * baseline is read by baselineAtTag exactly as for a channel API result.
+ * The highest published release below the incoming version for `channel`, used
+ * only when the channel API cannot be read. The incoming tag already exists by
+ * the time the workflow runs this guard, so local tags cannot identify the
+ * currently published version safely.
  */
-function latestTaggedVersion(channel) {
+async function githubPublishedVersion(channel, incoming, request) {
+  const repository = process.env.GITHUB_REPOSITORY ?? repositoryFromOrigin()
+  if (!repository) throw new GuardError("Channel API failed and GITHUB_REPOSITORY is not set")
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "cz-cli-release-lineage",
+  }
+  const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN
+  if (token) headers.Authorization = `Bearer ${token}`
+  const releases = []
+  for (let page = 1; ; page++) {
+    const response = await request(`${GITHUB_API}/repos/${repository}/releases?per_page=100&page=${page}`, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!response.ok) throw new GuardError(`Failed to read GitHub releases (${response.status})`)
+    const items = await response.json()
+    if (!Array.isArray(items)) throw new GuardError("GitHub releases response is not an array")
+    releases.push(...items)
+    if (items.length < 100) break
+  }
+  return latestPublishedRelease(releases, channel, incoming)?.version
+}
+
+/** Select a published release below the candidate from the same channel. */
+export function latestPublishedRelease(releases, channel, incoming) {
   const pattern = channel === "stable" ? /^v\d+\.\d+\.\d+$/ : DEV_VERSION_RE
-  const tags = execFileSync("git", ["tag", "--list"], {
-    cwd: repoRoot(),
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "ignore"],
-  })
-    .split("\n")
-    .filter((tag) => pattern.test(tag))
-  return tags
-    .map((tag) => ({ tag, version: parseVersion(tag) }))
-    .sort((left, right) => compareVersions(right.version, left.version))[0]
-    ?.tag.replace(/^v(?=\d)/, "")
+  const candidate = parseVersion(incoming)
+  return releases
+    .filter((release) => release?.draft !== true && typeof release?.tag_name === "string" && pattern.test(release.tag_name))
+    .map((release) => ({ version: release.tag_name.replace(/^v(?=\d)/, ""), parsed: parseVersion(release.tag_name) }))
+    .filter((release) => compareVersions(release.parsed, candidate) < 0)
+    .sort((left, right) => compareVersions(right.parsed, left.parsed))[0]
+}
+
+/** `owner/repo` from origin, for local runs outside GitHub Actions. */
+function repositoryFromOrigin() {
+  try {
+    const remote = execFileSync("git", ["config", "--get", "remote.origin.url"], {
+      cwd: repoRoot(),
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim()
+    return /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(remote)?.[1]
+  } catch {
+    return undefined
+  }
 }
 
 function baselineTriple(version) {
@@ -242,7 +278,7 @@ async function main() {
   const channel = natural
   const incomingBaseline = args.baseline ?? localBaseline()
 
-  const published = args.published ?? (await publishedVersion(channel))
+  const published = args.published ?? (await publishedVersion(channel, incoming.raw))
 
   if (!published) {
     const verdict = {
@@ -360,12 +396,14 @@ function report(args, verdict, lines, code) {
   process.exit(code)
 }
 
-try {
-  await main()
-} catch (error) {
-  if (error instanceof GuardError) {
-    process.stderr.write(`release lineage guard: ${error.message}\n`)
-    process.exit(2)
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    await main()
+  } catch (error) {
+    if (error instanceof GuardError) {
+      process.stderr.write(`release lineage guard: ${error.message}\n`)
+      process.exit(2)
+    }
+    throw error
   }
-  throw error
 }
