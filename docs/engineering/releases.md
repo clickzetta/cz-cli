@@ -4,9 +4,10 @@ The [release-cos workflow](../../.github/workflows/release-cos.yml) builds and d
 
 Before either channel is updated, the workflow's lineage guard reads the current
 version from `cz-cli.ai`. If that host is unavailable, the guard falls back to the
-newest non-draft GitHub Release for the same channel and logs a warning. The
-fallback keeps a failed channel host from blocking releases while still comparing
-the incoming opencode baseline against the newest published release.
+highest Git tag for the same channel and logs a warning. The release workflow
+checks out all tags for this check. The fallback keeps a failed channel host from
+blocking releases while still comparing the incoming opencode baseline against
+the newest release recorded in Git.
 
 ## Nightly
 
