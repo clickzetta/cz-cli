@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { latestPublishedRelease, publishedVersion } from "../../../scripts/check-release-lineage.mjs"
 
 const root = path.resolve(import.meta.dirname, "../../..")
-const script = path.join(root, "scripts/check-release-lineage.mjs")
 const releases = [
   { tag_name: "v2.0.13", draft: false },
   { tag_name: "v2.0.14", draft: false },
@@ -113,22 +115,41 @@ describe("release lineage fallback", () => {
       return Response.json([{ tag_name: "v2.0.13" }, { tag_name: "v2.0.12" }])
     })
     expect(version).toBe("2.0.12")
-    const child = Bun.spawn(
-      [process.execPath, script, "--version", "2.0.13", "--baseline", "1.4.7", "--published", version!, "--json"],
-      { cwd: root, stdout: "pipe", stderr: "pipe" },
-    )
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ])
-    expect(stderr).toBe("")
-    expect(code).toBe(1)
-    expect(JSON.parse(stdout)).toMatchObject({
-      incoming: { version: "2.0.13", opencode: "1.4.7" },
-      published: { tag: "v2.0.12", opencode: "1.17.11" },
-      baseline_regresses: true,
-      result: "blocked",
-    })
+    const directory = mkdtempSync(path.join(tmpdir(), "cz-release-lineage-"))
+    try {
+      mkdirSync(path.join(directory, "scripts"))
+      mkdirSync(path.join(directory, "packages/opencode"), { recursive: true })
+      const script = path.join(directory, "scripts/check-release-lineage.mjs")
+      copyFileSync(path.join(root, "scripts/check-release-lineage.mjs"), script)
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: directory, stdio: "pipe" })
+      git("init")
+      writeFileSync(path.join(directory, "packages/opencode/package.json"), JSON.stringify({ version: "1.17.11" }))
+      git("add", ".")
+      git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Published release")
+      git("tag", "v2.0.12")
+      writeFileSync(path.join(directory, "packages/opencode/package.json"), JSON.stringify({ version: "1.4.7" }))
+      git("add", ".")
+      git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Incoming release")
+      git("tag", "v2.0.13")
+      const child = Bun.spawn(
+        [process.execPath, script, "--version", "2.0.13", "--published", version!, "--json"],
+        { cwd: directory, stdout: "pipe", stderr: "pipe" },
+      )
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      expect(stderr).toBe("")
+      expect(code).toBe(1)
+      expect(JSON.parse(stdout)).toMatchObject({
+        incoming: { version: "2.0.13", opencode: "1.4.7" },
+        published: { tag: "v2.0.12", opencode: "1.17.11" },
+        baseline_regresses: true,
+        result: "blocked",
+      })
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
