@@ -2,6 +2,15 @@
 
 The [release-cos workflow](../../.github/workflows/release-cos.yml) builds and distributes Nightly prereleases and Stable releases.
 
+Before either channel is updated, the workflow's lineage guard reads the current
+version from `cz-cli.ai`. If that host is unavailable, the guard queries GitHub
+Releases and logs a warning. It selects the highest published, non-draft release
+from the same channel whose version is lower than the incoming version, across
+all result pages. The incoming release tag already exists when a tag-triggered
+workflow runs, so local tags cannot establish which version was published.
+The release workflow checks out all tags to read each version's opencode baseline.
+If GitHub cannot provide a prior release, the guard fails.
+
 ## Nightly
 
 A push of a tag named `dev-vX.Y.Z.<suffix>` triggers the workflow. The tag can be lightweight or annotated. For manual dispatch, pass the existing tag as the `version` input and select a ref whose commit matches the tag. The workflow checks that the tag resolves to the run's `GITHUB_SHA` and verifies the release lineage.

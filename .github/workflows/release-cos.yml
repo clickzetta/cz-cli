@@ -89,6 +89,7 @@ jobs:
       - name: Check release lineage
         env:
           FORCE_LINEAGE_SWITCH: ${{ vars.FORCE_LINEAGE_SWITCH }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           ARGS=(
             --version "${{ steps.release.outputs.version }}"
