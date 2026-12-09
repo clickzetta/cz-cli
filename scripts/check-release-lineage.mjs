@@ -39,6 +39,7 @@ const CHANNEL_API = {
   stable: "https://cz-cli.ai/api/stable",
   nightly: "https://cz-cli.ai/api/nightly",
 }
+const GITHUB_API = process.env.GITHUB_API_URL ?? "https://api.github.com"
 
 const DEV_VERSION_RE = /^dev-v(\d+)\.(\d+)\.(\d+)\.([0-9A-Za-z.-]+)$/
 const SEMVER_VERSION_RE = /^v?(\d+)\.(\d+)\.(\d+)([-+][\w.-]+)?$/
@@ -182,14 +183,69 @@ function baselineAtTag(tag) {
 async function publishedVersion(channel) {
   const url = CHANNEL_API[channel]
   if (!url) throw new GuardError(`Unknown channel: ${channel}`)
-  const response = await fetch(url, { signal: AbortSignal.timeout(15_000) })
-  if (response.status === 404) return undefined
-  if (!response.ok) {
-    throw new GuardError(`Failed to read ${channel} channel (${response.status})`)
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) })
+    if (response.status === 404) return undefined
+    if (!response.ok) throw new GuardError(`Failed to read ${channel} channel (${response.status})`)
+    const payload = await response.json()
+    if (!payload?.version) return undefined
+    return payload.version
+  } catch (error) {
+    // The channel host is a separate deployment from GitHub. When it is
+    // unreachable, has an expired certificate, or serves a bad response, the
+    // release workflow must still be able to compare against the newest release
+    // published for the same channel. GitHub is conservative: a draft is ignored,
+    // and a version whose artifacts failed to promote can only make the guard
+    // stricter, never let an older opencode baseline take a newer pointer.
+    const fallback = await githubPublishedVersion(channel)
+    if (!fallback) throw error
+    console.error(`warning: ${channel} channel API unavailable (${error instanceof Error ? error.message : error})`)
+    console.error(`warning: comparing against GitHub release ${fallback}`)
+    return fallback
   }
-  const payload = await response.json()
-  if (!payload?.version) return undefined
-  return payload.version
+}
+
+/**
+ * The newest non-draft GitHub release tag for `channel`, used only when the
+ * channel API cannot be read. The tag is the same version the channel API would
+ * report after a successful stable or nightly release.
+ */
+async function githubPublishedVersion(channel) {
+  const repository = process.env.GITHUB_REPOSITORY ?? repositoryFromOrigin()
+  if (!repository) throw new GuardError(`Channel API failed and GITHUB_REPOSITORY is not set`)
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "cz-cli-release-lineage",
+  }
+  const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN
+  if (token) headers.Authorization = `Bearer ${token}`
+  const response = await fetch(`${GITHUB_API}/repos/${repository}/releases?per_page=50`, {
+    headers,
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!response.ok) throw new GuardError(`Failed to read GitHub releases (${response.status})`)
+  const releases = await response.json()
+  if (!Array.isArray(releases)) throw new GuardError(`GitHub releases response is not an array`)
+  const pattern = channel === "stable" ? /^v\d+\.\d+\.\d+$/ : DEV_VERSION_RE
+  return releases
+    .filter((release) => release?.draft !== true && typeof release?.tag_name === "string" && pattern.test(release.tag_name))
+    .map((release) => ({ tag: release.tag_name, version: parseVersion(release.tag_name) }))
+    .sort((left, right) => compareVersions(right.version, left.version))[0]
+    ?.tag.replace(/^v(?=\d)/, "")
+}
+
+/** `owner/repo` from origin, for local runs outside GitHub Actions. */
+function repositoryFromOrigin() {
+  try {
+    const remote = execFileSync("git", ["config", "--get", "remote.origin.url"], {
+      cwd: repoRoot(),
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim()
+    return /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(remote)?.[1]
+  } catch {
+    return undefined
+  }
 }
 
 function baselineTriple(version) {
