@@ -1,16 +1,8 @@
 /**
  * Which ClickZetta llm.json entry is the session's — the ONE answer to that question.
  *
- * It lived in the TUI plugin's data module until three copies of the same chain existed
- * (here, `ai-gateway quota`, and `resolveDefaultKey`) and two of them disagreed: this one
- * refuses to pick between several ClickZetta entries, the command guessed the first. So
- * `cz-cli ai-gateway quota` reported one tenant's allowance while the sidebar, looking at
- * the same llm.json, showed nothing — and a comment in the command claimed the two "never
- * disagree about the same key". They can only not disagree if they ask the same code.
- *
- * NOT the same question as `resolveDefaultKey` in commands/ai-gateway.ts, which picks *a*
- * key to authenticate an admin call with; any usable key does there. This picks *the*
- * key the session is spending, where guessing misreports whose quota the user is seeing.
+ * The TUI, `ai-gateway quota`, and the default `ai-gateway model list` share this
+ * selection so each resolves the same key and gateway.
  */
 import { readLlmEntries } from "./native-config.js"
 

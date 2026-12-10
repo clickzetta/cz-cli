@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { readLlmEntries, setActiveModel, writeLlmEntries } from "../src/llm/native-config.js"
 import { onFetch, onStudio, requireTestHome, stubStudioContext } from "./support/cz-fixtures.js"
@@ -12,6 +12,8 @@ import { onFetch, onStudio, requireTestHome, stubStudioContext } from "./support
 // stubStudioContext() + a real profiles.toml.
 
 const modelListBodies: unknown[] = []
+let adminKeyRequests = 0
+let adminKeyStatus = 200
 let nextKeyID = 100
 const gatewayKeys = new Map<number, { alias: string; value: string }>()
 
@@ -29,6 +31,8 @@ function modelRows(count: number) {
 // envelope `code` to be 0/200, so every response wraps data as { code: 200 }.
 function registerGatewayFixtures() {
   onStudio("/llm-gateway-admin/v2/virtual-key/listWithAuth", (body) => {
+    adminKeyRequests++
+    if (adminKeyStatus !== 200) return new Response("admin unavailable", { status: adminKeyStatus })
     const alias = typeof (body as Record<string, unknown> | undefined)?.vApiKeyAlias === "string"
       ? String((body as Record<string, unknown>).vApiKeyAlias)
       : undefined
@@ -85,6 +89,8 @@ function firstJson(output: string) {
 beforeEach(() => {
   gatewayKeys.clear()
   modelListBodies.length = 0
+  adminKeyRequests = 0
+  adminKeyStatus = 200
   nextKeyID = 100
   // Start from an empty provider map so each test's expectations don't inherit
   // entries written by an earlier one (Bun shares a process across test files).
@@ -106,13 +112,13 @@ beforeEach(() => {
 })
 
 describe("ai-gateway model list", () => {
-  test("explains empty model lists as likely missing AIGW admin permission", async () => {
+  test("reports an empty admin result without claiming the key is invalid", async () => {
     const result = await execute("ai-gateway model list empty_key")
     const json = firstJson(result.output)
 
     expect(result.exitCode).toBe(0)
     expect(json.data).toEqual([])
-    expect(json.ai_message).toBe("No AIGW models returned. This usually means the virtual key VALUE is wrong (did you pass the alias by mistake?). Get the actual key value via: cz-cli ai-gateway key get <alias>")
+    expect(json.ai_message).toBe("No models returned for this page. Check the selected LLM gateway or the profile's virtual-key access.")
   })
 
   test("defaults to 10 models and explains how to adjust the cap", async () => {
@@ -145,6 +151,166 @@ describe("ai-gateway model list", () => {
     expect(json.ai_message).toBeUndefined()
   })
 
+  function withModelEntry(name = "staging", apiKey = "staging-key") {
+    writeLlmEntries({
+      llm: {
+        production: { provider: "clickzetta", api_key: "production-key", base_url: "https://prod.example" },
+        [name]: { provider: "clickzetta", api_key: apiKey, base_url: "https://staging.example" },
+      },
+    })
+    setActiveModel(`${name}/anthropic/claude-test`)
+  }
+
+  function stubModelCatalog(apiKey = "staging-key", status = 200) {
+    const calls: string[] = []
+    onFetch({
+      match: (url) => url === "https://staging.example/gateway/v1/models",
+      respond: (_url, method, _body, headers) => {
+        expect(method).toBe("GET")
+        expect(headers.authorization).toBe(`Bearer ${apiKey}`)
+        calls.push(headers["anthropic-version"] ?? "openai")
+        if (status !== 200) return new Response("catalog unavailable", { status })
+        return {
+          data: (headers["anthropic-version"]
+            ? ["shared", "anthropic/claude-test"]
+            : ["shared", "openai/test", "google/gemini-test"])
+            .map((id) => ({ id })),
+        }
+      },
+    })
+    return calls
+  }
+
+  test("defaults to the active LLM key and URL with no profile configured", async () => {
+    withModelEntry()
+    unlinkSync(join(requireTestHome(), ".clickzetta", "profiles.toml"))
+    const calls = stubModelCatalog()
+
+    const result = await execute("ai-gateway model list --no-limit")
+    const json = firstJson(result.output)
+
+    expect(result.exitCode).toBe(0)
+    expect(json.data.map((row: { modelIdentifier: string }) => row.modelIdentifier))
+      .toEqual(["shared", "openai/test", "google/gemini-test", "anthropic/claude-test"])
+    expect(json.ai_message).toContain("Using LLM 'staging'")
+    expect(result.output).not.toContain("staging-key")
+    expect(calls).toEqual(["openai", "2023-06-01"])
+    expect(adminKeyRequests).toBe(0)
+    expect(modelListBodies).toEqual([])
+  })
+
+  test("paginates the merged gateway catalog", async () => {
+    withModelEntry()
+    stubModelCatalog()
+    const result = await execute("ai-gateway model list --limit 2 --page 2")
+    const json = firstJson(result.output)
+    expect(result.exitCode).toBe(0)
+    expect(json.data.map((row: { modelIdentifier: string }) => row.modelIdentifier))
+      .toEqual(["google/gemini-test", "anthropic/claude-test"])
+    expect(json.ai_message).toContain("Showing 2 of 4 models.")
+  })
+
+  test("requires a selected LLM when several entries exist", async () => {
+    withModelEntry()
+    setActiveModel("unconfigured/model")
+    const result = await execute("ai-gateway model list")
+    expect(result.exitCode).toBe(1)
+    expect(result.output).toContain("Select a ClickZetta LLM")
+    expect(adminKeyRequests).toBe(0)
+  })
+
+  test("an explicit ref prefers a matching profile alias over a local entry", async () => {
+    withModelEntry()
+    gatewayKeys.set(100, { alias: "staging", value: "admin-key" })
+    const calls = stubModelCatalog()
+    const result = await execute("ai-gateway model list staging")
+    expect(result.exitCode).toBe(0)
+    expect(modelListBodies.at(-1)).toMatchObject({ virtualKey: "admin-key" })
+    expect(calls).toEqual([])
+  })
+
+  test("an empty admin result falls back to the named LLM entry", async () => {
+    withModelEntry("empty_key")
+    gatewayKeys.set(100, { alias: "empty_key", value: "empty_key" })
+    const calls = stubModelCatalog()
+    const result = await execute("ai-gateway model list empty_key --no-limit")
+    expect(result.exitCode).toBe(0)
+    expect(modelListBodies.at(-1)).toMatchObject({ virtualKey: "empty_key" })
+    expect(calls).toHaveLength(2)
+    expect(firstJson(result.output).count).toBe(4)
+  })
+
+  test("an unknown profile alias falls back to the named LLM entry", async () => {
+    withModelEntry()
+    const calls = stubModelCatalog()
+    const result = await execute("ai-gateway model list staging")
+    expect(result.exitCode).toBe(0)
+    expect(adminKeyRequests).toBe(2)
+    expect(modelListBodies).toEqual([])
+    expect(calls).toHaveLength(2)
+  })
+
+  test("an admin 404 falls back to the entry matching the supplied key", async () => {
+    withModelEntry()
+    adminKeyStatus = 404
+    const calls = stubModelCatalog()
+    const result = await execute("ai-gateway model list staging-key")
+    expect(result.exitCode).toBe(0)
+    expect(adminKeyRequests).toBe(1)
+    expect(calls).toHaveLength(2)
+    expect(firstJson(result.output).count).toBe(4)
+  })
+
+  test("an admin 403 preserves the authorization failure", async () => {
+    withModelEntry()
+    adminKeyStatus = 403
+    const calls = stubModelCatalog()
+    const result = await execute("ai-gateway model list staging")
+    expect(result.exitCode).toBe(1)
+    expect(result.output).toContain("403")
+    expect(calls).toEqual([])
+  })
+
+  test("catalog failures produce an error instead of an empty result", async () => {
+    withModelEntry()
+    stubModelCatalog("staging-key", 401)
+    const result = await execute("ai-gateway model list")
+    expect(result.exitCode).toBe(1)
+    expect(result.output).toContain("HTTP 401")
+    expect(adminKeyRequests).toBe(0)
+  })
+
+  test("rejects a masked key before requesting credentials", async () => {
+    const result = await execute("ai-gateway model list abcd****efgh")
+    expect(result.exitCode).toBe(2)
+    expect(firstJson(result.output).error.code).toBe("USAGE_ERROR")
+    expect(adminKeyRequests).toBe(0)
+  })
+
+  test("keeps the available protocol catalog when the other route is absent", async () => {
+    withModelEntry()
+    onFetch({
+      match: (url) => url === "https://staging.example/gateway/v1/models",
+      respond: (_url, _method, _body, headers) => headers["anthropic-version"]
+        ? { data: [{ id: "anthropic/claude-test" }] }
+        : new Response("not found", { status: 404 }),
+    })
+    const result = await execute("ai-gateway model list")
+    expect(result.exitCode).toBe(0)
+    expect(firstJson(result.output).data).toEqual([{
+      modelIdentifier: "anthropic/claude-test", modelName: "anthropic/claude-test", modelDesc: "",
+    }])
+  })
+
+  test.each(["--page 0", "--page 1.5", "--limit -1", "--no-limit --page-size 0"])(
+    "rejects invalid pagination before network requests (%s)",
+    async (options) => {
+      const result = await execute(`ai-gateway model list ${options}`)
+      expect(result.exitCode).toBe(2)
+      expect(adminKeyRequests).toBe(0)
+      expect(modelListBodies).toEqual([])
+    },
+  )
 })
 
 describe("ai-gateway key add-to-llm", () => {

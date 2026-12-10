@@ -37,21 +37,38 @@ export function normalizeLlmBaseUrl(provider: string, url: string | undefined) {
 export async function firstClickzettaModel(baseUrl: string | undefined, apiKey: string): Promise<string | undefined> {
   const base = normalizeLlmBaseUrl("clickzetta", baseUrl)
   if (!base) return undefined
-  const openai = await listClickzettaModels(base, apiKey, {})
+  const openai = await listClickzettaModels(base, apiKey, {}).catch(() => [])
   if (openai[0]) return openai[0]
-  const anthropic = await listClickzettaModels(base, apiKey, { "anthropic-version": "2023-06-01" })
+  const anthropic = await listClickzettaModels(base, apiKey, { "anthropic-version": "2023-06-01" }).catch(() => [])
   return anthropic.find((id) => id.toLowerCase().includes("claude"))
 }
 
-/** The model ids one of the gateway's `/models` lists names, [] when it cannot be read. */
+export async function discoverClickzettaModels(baseUrl: string | undefined, apiKey: string) {
+  const base = normalizeLlmBaseUrl("clickzetta", baseUrl)
+  if (!base) throw new Error("The selected ClickZetta LLM has no gateway URL.")
+  const results = await Promise.allSettled([
+    listClickzettaModels(base, apiKey, {}),
+    listClickzettaModels(base, apiKey, { "anthropic-version": "2023-06-01" }),
+  ])
+  const available = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : [])
+  if (available.length === 0) {
+    const failure = results.find((result) => result.status === "rejected")
+    throw failure?.reason ?? new Error("The gateway model catalog could not be read.")
+  }
+  return [...new Set(available.flat())]
+}
+
 async function listClickzettaModels(base: string, apiKey: string, headers: Record<string, string>) {
-  const body = await fetch(`${base}/models`, {
+  const response = await fetch(`${base}/models`, {
     method: "GET",
     headers: { ...headers, Authorization: `Bearer ${apiKey}` },
+    signal: AbortSignal.timeout(15_000),
+    redirect: "error",
   })
-    .then((response) => (response.ok ? (response.json() as Promise<{ data?: Array<{ id?: unknown }> }>) : undefined))
-    .catch(() => undefined)
-  return (body?.data ?? []).flatMap((entry) => (typeof entry?.id === "string" ? [entry.id] : []))
+  if (!response.ok) throw new Error(`Gateway model catalog request failed (HTTP ${response.status}).`)
+  const body = await response.json() as { data?: Array<{ id?: unknown }> } | null
+  if (!Array.isArray(body?.data)) throw new Error("The gateway returned an invalid model catalog.")
+  return body.data.flatMap((entry) => (typeof entry?.id === "string" ? [entry.id] : []))
 }
 
 export interface LlmProbe {
