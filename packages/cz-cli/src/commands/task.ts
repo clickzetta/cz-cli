@@ -630,14 +630,8 @@ async function readDraftParamsForSave(
   options?: { requireNonStudioType: boolean },
 ) {
   const draft = draftParameters((await getTaskDetail(sc, fileId)).data)
-  const detail = draft.detail
-  const taskDetail = draft.taskDetail
-  const fileTypes = [taskDetail.fileType, taskDetail.file_type, detail.fileType, detail.file_type]
-    .filter((value) => value != null)
-    .map((value) => typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value)
-  const fileType = fileTypes[0]
-  if ((options?.requireNonStudioType && fileType === undefined) ||
-    fileTypes.some((value) => typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value !== fileType)) {
+  const fileType = readTaskFileType(draft.detail, draft.taskDetail)
+  if (fileType === null || (options?.requireNonStudioType && fileType === undefined)) {
     handledError("INVALID_RESPONSE", "Cannot read current task type; draft was not saved.", { format })
   }
   if (options?.requireNonStudioType && typeof fileType === "number" && UI_ONLY_FILE_TYPES.has(fileType)) {
@@ -879,6 +873,17 @@ function recoverOutputTableRecords(blob: string): Record<string, string>[] | und
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function readTaskFileType(data: Record<string, unknown>, detail: Record<string, unknown>) {
+  const fileTypes = [detail.fileType, detail.file_type, data.fileType, data.file_type]
+    .filter((value) => value != null)
+    .map((value) => typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value)
+  if (fileTypes.length === 0) return undefined
+  const fileType = fileTypes[0]
+  if (typeof fileType !== "number" || !Number.isSafeInteger(fileType) || fileType < 0
+      || fileTypes.some((value) => value !== fileType)) return null
+  return fileType
 }
 
 function getObjectList(value: unknown): Record<string, unknown>[] {
@@ -3803,7 +3808,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
       )
       .command(
         "delete <task>",
-        "[🔴 DESTRUCTIVE] Delete a task. Draft tasks: delete directly. Published tasks: undeploy first, then delete. Requires confirmation.",
+        "[🔴 DESTRUCTIVE] Delete a draft or offline task. For published multi-table CDC, run 'task cdc offline' first. Requires confirmation.",
         (y: Argv) =>
           y
             .positional("task", { type: "string", demandOption: true, describe: "Task name or ID" })
@@ -3818,6 +3823,28 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               if (!ok) {
                 success({ message: "Cancelled by user.", action: "task.delete", executed: false }, { format })
                 return
+              }
+            }
+            const detailResp = await getTaskDetail(sc, taskId)
+            const data = isRecord(detailResp.data) ? detailResp.data : {}
+            const detail = isRecord(data.taskDetail) ? data.taskDetail : data
+            const fileType = readTaskFileType(data, detail)
+            if (fileType == null) {
+              handledError("INVALID_RESPONSE", "Cannot determine the task type for deletion.", { format })
+            }
+            if (fileType === StudioFileType.MultipleRISync) {
+              const rawState = detail.fileFlowStatus ?? data.fileFlowStatus ?? detail.fileStatus ?? data.fileStatus
+              const state = typeof rawState === "number" || typeof rawState === "string" ? Number(rawState) : undefined
+              const deployStatus = detail.deployStatus ?? data.deployStatus
+              const hasDeployment = deployStatus != null && deployStatus !== StudioCdcDeployStatus.NotDeployed
+                && deployStatus !== String(StudioCdcDeployStatus.NotDeployed)
+              if ((state !== StudioTaskEditState.WaitForSave && state !== StudioTaskEditState.WaitForPublish)
+                  || hasDeployment || Number(detail.cdcTaskId ?? data.cdcTaskId) > 0) {
+                handledError(
+                  "CDC_TASK_NOT_OFFLINE",
+                  `Delete requires an offline CDC task. Take it offline with 'cz-cli task cdc offline ${taskId}' and retry.`,
+                  { format },
+                )
               }
             }
             const resp = await deleteTask(sc, { scheduleTaskId: taskId, projectId: sc.projectId })

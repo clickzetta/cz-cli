@@ -44,7 +44,7 @@ export const CLICKZETTA_AGENT_SYSTEM_PROMPT = [
   "cz-cli task deploy <task>                     Publish/deploy a task (alias: online)",
   "cz-cli task undeploy <task>                   Undeploy a task, irreversible (alias: offline)",
   "cz-cli task execute <task>                    Execute ad-hoc; auto-uses saved manual params as defaults (--param KEY=VAL overrides); warns if unresolved ${placeholders} remain (SQL will fail, Python/Shell silently keeps literal string)",
-  "cz-cli task delete <task>                     Delete draft/offline task",
+  "cz-cli task delete <task>                     Delete a draft or offline task. For published multi-table CDC, use 'task cdc offline' first.",
   "cz-cli task flow dag <task>                   Get flow DAG",
   "cz-cli task flow submit <task>                Publish flow. After publish, validate formal scheduled behavior with `cz-cli runs list --task <task> --run-type SCHEDULE`",
   "cz-cli task flow temp-run <task>              Start a TEMP/ad-hoc flow run for debugging only; does NOT create a formal scheduled run",
