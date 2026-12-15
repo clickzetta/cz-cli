@@ -3808,7 +3808,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
       )
       .command(
         "delete <task>",
-        "[🔴 DESTRUCTIVE] Delete a draft or offline task. For published multi-table CDC, run 'task cdc offline' first. Requires confirmation.",
+        "[🔴 DESTRUCTIVE] Delete a draft or offline task. For published tasks, run 'task undeploy' first. For published multi-table CDC, run 'task cdc offline' first. Requires confirmation.",
         (y: Argv) =>
           y
             .positional("task", { type: "string", demandOption: true, describe: "Task name or ID" })
