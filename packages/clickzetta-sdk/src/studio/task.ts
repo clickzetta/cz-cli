@@ -63,6 +63,8 @@ export interface SaveTaskConfigParams {
   projectId: number
   updateBy: string
   instanceName: string
+  scheduleType?: number
+  scheduleConfigType?: number
   scheduleCreatedType?: string
   cronExpress?: string
   retryCount?: number
@@ -269,10 +271,10 @@ export function saveTaskConfig(config: StudioConfig, params: SaveTaskConfigParam
       ...(params.connectionParam !== undefined && { connectionParam: params.connectionParam }),
       ...(params.dataFileVersion !== undefined && { dataFileVersion: params.dataFileVersion }),
       scheduleRateType: params.scheduleRateType ?? 2,
-      scheduleType: 1,
+      scheduleType: params.scheduleType ?? 1,
       fileCreateType: 1,
       scheduleCreatedType: params.scheduleCreatedType ?? "2",
-      scheduleConfigType: "1",
+      scheduleConfigType: params.scheduleConfigType ?? "1",
       ...(params.schedule !== undefined && { schedule: params.schedule }),
       ...(params.frequency !== undefined && { frequency: params.frequency }),
       ...(params.scheduleStartTime !== undefined && { scheduleStartTime: params.scheduleStartTime }),

@@ -80,9 +80,11 @@ Set the destination with `--target-schema` and `--target-table`.
 
 Supply an INTEGRATION cluster name or ID with `--vc` when creating a draft
 or configuring one without a saved execution cluster. With `--task-id`,
-the command can reuse a valid saved cluster. A schedule update preserves saved
-fields and fills missing start and end dates. The command keeps the draft's
-saved description or uses `--description` when creating a draft.
+the command can reuse a valid saved cluster. The task must belong to the active
+project, which the command verifies from the task detail before preview or
+writes. A schedule update preserves saved fields, including `scheduleType`
+and `scheduleConfigType`, and fills missing start and end dates. The command
+keeps the draft's saved description or uses `--description` when creating a draft.
 
 The Studio preview must match every requested datasource, database, and table,
 including each `--extra-source`, before the command saves the schedule or

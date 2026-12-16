@@ -1116,6 +1116,8 @@ async function existingMergeTaskConfig(sc: StudioConfig, fileId: number) {
     dependencyTimeoutUnit: str(old.dependencyTimeoutUnit),
     connectionParam: str(old.connectionParam),
     scheduleRateType: num(old.scheduleRateType),
+    scheduleType: num(old.scheduleType),
+    scheduleConfigType: num(old.scheduleConfigType),
     triggerType: num(old.triggerType),
     ...existingStudioScheduleFields(old),
   }
@@ -1851,6 +1853,22 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               if (fileType !== StudioFileType.MultipleRISync || task.nodeId) {
                 error("NOT_A_CDC_PIPELINE", `Task ${fileId} must be a standalone MULTI_REALTIME task (fileType 281).`, {
                   format,
+                  extra: { task_id: fileId },
+                })
+                return
+              }
+              const projectId = task.projectId ?? outer.projectId
+              if (typeof projectId !== "number" && typeof projectId !== "string") {
+                error("INVALID_RESPONSE", `Cannot read the owning project for task ${fileId}.`, {
+                  format,
+                  extra: { task_id: fileId },
+                })
+                return
+              }
+              if (String(projectId) !== String(sc.projectId)) {
+                error("INVALID_ARGUMENTS", `Task ${fileId} belongs to project ${projectId}. Select its workspace before using --task-id (active project: ${sc.projectId}).`, {
+                  format,
+                  exitCode: 2,
                   extra: { task_id: fileId },
                 })
                 return

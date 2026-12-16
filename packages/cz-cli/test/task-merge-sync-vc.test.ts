@@ -6,6 +6,7 @@ import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 const TASK_ID = 13536001
+const PROJECT_ID = 1417759
 const command = "task create-merge-sync merge_sync --folder 1001 --source 1555 --source-db db1 " +
   "--tables t1 --target 14000 --target-schema public --target-table merged"
 const operations: string[] = []
@@ -36,6 +37,7 @@ let savedSources: MergeRuleCheckResult["previewObjectVos"]
 let persistSnapshot: boolean
 let readbackContent: string | undefined
 let nestedDetail: boolean
+let taskProjectId: number | string | undefined
 
 const { execute } = await import("../src/execute.ts")
 
@@ -78,11 +80,12 @@ beforeEach(() => {
   persistSnapshot = true
   readbackContent = undefined
   nestedDetail = false
+  taskProjectId = PROJECT_ID
   writeFileSync(
     join(process.env.CLICKZETTA_TEST_HOME!, ".clickzetta", "profiles.toml"),
     "[profiles.test]\npat = 'pat'\nworkspace = 'quick_start'\ninstance = 'tmwmzxzs'\n",
   )
-  stubStudioContext({ userId: 777, projectId: 1417759, workspaceName: "quick_start" })
+  stubStudioContext({ userId: 777, projectId: PROJECT_ID, workspaceName: "quick_start" })
 
   onStudio("/ide-authority/v1/projectDataSources/list", () => {
     reads.push("datasources")
@@ -98,7 +101,7 @@ beforeEach(() => {
   onStudio("/ide-admin/v1/dataFile/getDetail", () => {
     const detail = {
       id: TASK_ID,
-      projectId: 1417759,
+      projectId: taskProjectId,
       dataFileName: "merge_sync",
       fileType: 281,
       fileContent: savedContent,
@@ -191,7 +194,11 @@ beforeEach(() => {
 })
 
 describe("task create-merge-sync", () => {
-  test("keeps the existing schedule and description when updating the definition and VC", async () => {
+  test.each([
+    { scheduleType: 4, scheduleConfigType: 3 },
+    { scheduleType: 0, scheduleConfigType: 0 },
+  ])("keeps the existing schedule and description when updating the definition and VC (%p)", async (scheduleTypes) => {
+    savedConfig = { ...savedConfig, ...scheduleTypes }
     savedContent = '{"pipelineType":2}'
     savedDescription = "Edited in Studio"
     const result = await execute(`${command} --task-id ${TASK_ID} --vc NEW_VC`)
@@ -214,6 +221,7 @@ describe("task create-merge-sync", () => {
     expect(String(saved.taskPriority)).toBe("5")
     expect(Number(saved.scheduleRateType)).toBe(1)
     expect(String(saved.scheduleCreatedType)).toBe("1")
+    expect(saved).toMatchObject(scheduleTypes)
     expect(Number(saved.triggerType)).toBe(2)
     expect(saved.dataFileOutputListReqs).toEqual([{ tableName: "ods.merged" }])
     expect(operations).toEqual(["check rule", "save schedule", "start edit", "cache rule", "save content"])
@@ -226,9 +234,42 @@ describe("task create-merge-sync", () => {
 
     expect(result.exitCode).toBe(0)
     expect(saveConfigCalls).toHaveLength(1)
-    expect(saveConfigCalls[0]).toMatchObject({ etlVcCode: "NEW_VC", etlVcId: "vc-new-id", fileDescription: "Orders merge" })
+    expect(saveConfigCalls[0]).toMatchObject({
+      etlVcCode: "NEW_VC",
+      etlVcId: "vc-new-id",
+      fileDescription: "Orders merge",
+      scheduleType: 1,
+      scheduleConfigType: "1",
+    })
     expect(savedDescription).toBe("Orders merge")
     expect(operations).toEqual(["create", "check rule", "save schedule", "start edit", "cache rule", "save content"])
+  })
+
+  test.each([
+    ["flat detail", false, PROJECT_ID + 1],
+    ["nested detail", true, String(PROJECT_ID + 1)],
+  ] as const)("rejects a task from another project before preview or writes (%s)", async (_label, nested, projectId) => {
+    nestedDetail = nested
+    taskProjectId = projectId
+    const result = await execute(`${command} --task-id ${TASK_ID} --vc NEW_VC --format json`)
+
+    expect(result.exitCode).toBe(2)
+    expect(JSON.parse(result.output)).toMatchObject({
+      error: { code: "INVALID_ARGUMENTS", message: expect.stringContaining(`belongs to project ${projectId}`) },
+      task_id: TASK_ID,
+    })
+    expect(reads).toEqual([])
+    expect(operations).toEqual([])
+  })
+
+  test("stops before preview or writes when the task detail has no project ID", async () => {
+    taskProjectId = undefined
+    const result = await execute(`${command} --task-id ${TASK_ID} --vc NEW_VC --format json`)
+
+    expect(result.exitCode).toBe(1)
+    expect(JSON.parse(result.output)).toMatchObject({ error: { code: "INVALID_RESPONSE" }, task_id: TASK_ID })
+    expect(reads).toEqual([])
+    expect(operations).toEqual([])
   })
 
   test("requires an execution VC before doing work for a new draft", async () => {
@@ -394,6 +435,7 @@ describe("task create-merge-sync", () => {
 
   test("keeps all three parameter lists and uses the same edit session for content and snapshot", async () => {
     nestedDetail = true
+    taskProjectId = String(PROJECT_ID)
     savedParams = {
       paramValueList: [{ paramKey: "task_param", paramValue: "value", ref: 0 }],
       inputParamValueList: [{ paramKey: "input_param", dependencyId: "901", paramValue: "upstream_param" }],
