@@ -9,8 +9,14 @@ const RUN_DETAIL = "/ide-admin/v1/taskInst/getDetail"
 const PARAMETER_FIELDS = new Set(["paramValueList", "inputParamValueList", "outputParamValueList"])
 
 function debugString(value: unknown): string {
-  const text = JSON.stringify(value)
+  if (value === undefined) return "undefined"
+  const text = JSON.stringify(value) ?? String(value)
   return text.length > 2000 ? `${text.slice(0, 2000)}...<truncated>` : text
+}
+
+export interface StudioRequestOptions {
+  /** Keep the request body out of the debug log. Use it for bodies that carry credentials. */
+  redactBody?: boolean
 }
 
 export async function studioRequest<T>(
@@ -19,6 +25,7 @@ export async function studioRequest<T>(
   body: unknown,
   extraHeaders?: Record<string, string>,
   method: string = "POST",
+  options: StudioRequestOptions = {},
 ) {
   // Draft and ad hoc endpoints can echo parameter values in failure responses.
   const sensitiveResponse = path === FILE_DETAIL || path === SAVE_FILE_CONFIGURATION || path === ADHOC_EXECUTE || path === RUN_DETAIL
@@ -52,7 +59,7 @@ export async function studioRequest<T>(
         key, PARAMETER_FIELDS.has(key) || key === "params" ? "[redacted]" : value,
       ]))
       : body
-    process.stderr.write(`[debug] studioRequest: ${method} ${config.baseUrl}${path} body=${debugString(debugBody)} headers=${debugString(debugHeaders)}\n`)
+    process.stderr.write(`[debug] studioRequest: ${method} ${config.baseUrl}${path} body=${options.redactBody ? "<redacted>" : debugString(debugBody)} headers=${debugString(debugHeaders)}\n`)
   }
   const resp = await request<T>(opts, path, body, method)
   const code = sensitiveResponse ? resp?.code : resp.code
@@ -63,10 +70,12 @@ export async function studioRequest<T>(
     process.stderr.write(`[debug] studioRequest: ${path} code=${diagnosticCode}\n`)
   }
   if (code !== 0 && code !== "0" && code !== "200" && code !== 200) {
-    throw new ClickZettaApiError(
+    const error = new ClickZettaApiError(
       diagnosticCode,
       (sensitiveResponse ? undefined : resp.message) ?? `Studio API error (code=${diagnosticCode})`,
     )
+    error.requestId = resp?.requestId
+    throw error
   }
   return resp
 }

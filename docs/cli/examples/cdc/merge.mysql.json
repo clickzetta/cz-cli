@@ -1,0 +1,30 @@
+{
+  "source_datasource_name": "xl_test_mysql8",
+  "source_ds_type": "mysql",
+  "sink_datasource_name": "LAKEHOUSE_wanxin_test_08",
+  "sink_schema": "public",
+  "virtual_tables": [
+    {
+      "target_schema": "public",
+      "target_table": "all_type_pk_merged",
+      "rules": [
+        {
+          "schema_filter": {
+            "condition": "equals",
+            "value": "public"
+          },
+          "table_filter": {
+            "condition": "equals",
+            "value": "all_type_pk"
+          }
+        }
+      ]
+    }
+  ],
+  "source_event_types": [
+    "c",
+    "u",
+    "d"
+  ],
+  "vc": "SYNC_VC"
+}

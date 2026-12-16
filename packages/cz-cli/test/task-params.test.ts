@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mergeTaskParamValueList, parseParamValueList } from "../src/commands/task.ts"
+import { mergeTaskParamValueList, parseParamOverrides, parseParamValueList } from "../src/commands/task.ts"
 
 describe("parseParamValueList", () => {
   test("parses over-escaped JSON params from Windows-style shells", () => {
@@ -51,6 +51,35 @@ describe("parseParamValueList", () => {
       expect.objectContaining({ paramKey: "ds", paramValue: "$[yyyyMMdd]", paramType: "system" }),
       expect.objectContaining({ paramKey: "tb_name", paramValue: "new_table", paramType: "manual" }),
       expect.objectContaining({ paramKey: "owner", paramValue: "alice", paramType: "manual" }),
+    ])
+  })
+
+  test("preserves $[yyyyMMdd, -2d] and sets explicit paramType via object entries or paramTypes map", () => {
+    const parsed = parseParamValueList('{"bizdate":{"paramValue":"$[yyyyMMdd, -2d]","paramType":"manual"},"auto_p":{"value":"1","paramType":"auto"}}')
+    expect(parsed).toEqual([
+      expect.objectContaining({ paramKey: "bizdate", paramValue: "$[yyyyMMdd, -2d]", paramType: "manual" }),
+      expect.objectContaining({ paramKey: "auto_p", paramValue: "1", paramType: "auto" }),
+    ])
+
+    expect(parseParamOverrides('{"bizdate":{"paramType":"manual"}}')).toEqual({
+      bizdate: { paramType: "manual" },
+    })
+    expect(parseParamValueList('{"bizdate":{"paramType":"manual"}}')).toBeNull()
+    expect(parseParamOverrides('{"bizdate":{"paramValue":"$[yyyyMMdd]","paramType":"bogus"}}')).toBeNull()
+    expect(parseParamOverrides('{"bizdate":{"value":"a","paramValue":"b"}}')).toBeNull()
+
+    const mergedTypeOnly = mergeTaskParamValueList([
+      { paramKey: "bizdate", paramValue: "$[yyyyMMdd, -2d]", paramType: "system", encrypt: false, ignore: false, id: "10", ref: 0 },
+    ], {}, { bizdate: "manual" })
+    expect(mergedTypeOnly).toEqual([
+      expect.objectContaining({ id: "10", paramKey: "bizdate", paramValue: "$[yyyyMMdd, -2d]", paramType: "manual" }),
+    ])
+
+    const mergedValueAndType = mergeTaskParamValueList([
+      { paramKey: "bizdate", paramValue: "$[yyyyMMdd, -1d]", paramType: "system", encrypt: false, ignore: false, id: "10", ref: 0 },
+    ], { bizdate: "$[yyyyMMdd, -2d]" }, { bizdate: "manual" })
+    expect(mergedValueAndType).toEqual([
+      expect.objectContaining({ id: "10", paramKey: "bizdate", paramValue: "$[yyyyMMdd, -2d]", paramType: "manual" }),
     ])
   })
 })

@@ -466,6 +466,106 @@ verify_checksum() {
   fi
 }
 
+resolve_executable() (
+  EXECUTABLE="$1"
+  LINKS=0
+  # The runtime uses dirname(process.execPath). Follow the PATH entry's symlinks
+  # with plain readlink so this also works without GNU readlink -f.
+  while [ -L "$EXECUTABLE" ]; do
+    [ "$LINKS" -lt 40 ] || return 1
+    TARGET=$(readlink -- "$EXECUTABLE" 2>/dev/null) || return 1
+    case "$TARGET" in
+      /*) EXECUTABLE="$TARGET" ;;
+      *) EXECUTABLE="$(dirname -- "$EXECUTABLE")/$TARGET" ;;
+    esac
+    LINKS=$((LINKS + 1))
+  done
+  [ -f "$EXECUTABLE" ] && [ -x "$EXECUTABLE" ] || return 1
+  EXECUTABLE_DIR=$(CDPATH= cd -P -- "$(dirname -- "$EXECUTABLE")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\\n' "$EXECUTABLE_DIR" "\${EXECUTABLE##*/}"
+)
+
+npm_shim_target() {
+  # Match the two node exec lines emitted by npm cmd-shim. Only the global and
+  # local npm layouts are accepted, and the shim is read as text.
+  awk '
+    { sub(/\\r$/, "") }
+    NR == 1 && $0 != "#!/bin/sh" { exit }
+    NR > 16 { exit }
+    /^  exec "\\$basedir\\/node" +/ { bundled = $0 }
+    /^  exec node +"\\$basedir\\/(node_modules|\\.\\.)\\/@clickzetta\\/cz-cli\\/bin\\/run\\.js" "\\$@"$/ {
+      sub(/^  exec node +/, "")
+      sub(/^  exec "\\$basedir\\/node" +/, "", bundled)
+      if ($0 != bundled) exit
+      sub(/^"\\$basedir\\//, "")
+      sub(/" "\\$@"$/, "")
+      print
+      exit
+    }
+  ' "$1"
+}
+
+has_runtime_assets() (
+  EXECUTABLE=$(resolve_executable "$1") || return 1
+  NODE=node
+  SHIM_TARGET=
+  case "$EXECUTABLE" in
+    */@clickzetta/cz-cli/bin/run.js) ;;
+    *)
+      case "$(uname -s)" in
+        *CYGWIN*|*MINGW*|*MSYS*)
+          SHIM_TARGET=$(npm_shim_target "$EXECUTABLE" 2>/dev/null) || SHIM_TARGET=
+          if [ -n "$SHIM_TARGET" ]; then
+            SHIM_DIR=$(dirname -- "$EXECUTABLE")
+            EXECUTABLE=$(resolve_executable "$SHIM_DIR/$SHIM_TARGET") || return 1
+            if [ -x "$SHIM_DIR/node" ]; then NODE="$SHIM_DIR/node"; fi
+          fi
+          ;;
+      esac
+      ;;
+  esac
+
+  NPM_LAUNCHER=0
+  case "$EXECUTABLE" in
+    */@clickzetta/cz-cli/bin/run.js)
+      NPM_LAUNCHER=1
+      LAUNCHER_PATH="$EXECUTABLE"
+      if [ -n "$SHIM_TARGET" ] && command -v cygpath > /dev/null 2>&1; then
+        LAUNCHER_PATH=$(cygpath -w "$EXECUTABLE") || return 1
+      fi
+      # Use the installed npm resolver without invoking its download path.
+      NATIVE=$("$NODE" -e '
+        const path = require("node:path")
+        const binDir = path.dirname(process.argv[1])
+        const pkg = require(path.join(binDir, "..", "package.json"))
+        if (pkg.name !== "@clickzetta/cz-cli" || pkg.bin?.["cz-cli"] !== "bin/run.js") process.exit(1)
+        if (pkg.version !== "0.1.0" && !process.argv[2].includes(pkg.version)) process.exit(1)
+        const installed = require(path.join(binDir, "platform.js")).resolveInstalledBinary()
+        if (!installed) process.exit(1)
+        process.stdout.write(installed.binPath)
+      ' -- "$LAUNCHER_PATH" "$VERSION" 2>/dev/null) || return 1
+      case "$NATIVE" in
+        [A-Za-z]:*|\\\\\\\\*)
+          if command -v cygpath > /dev/null 2>&1; then
+            NATIVE=$(cygpath -u "$NATIVE") || return 1
+          fi
+          ;;
+      esac
+      EXECUTABLE=$(resolve_executable "$NATIVE") || return 1
+      ;;
+  esac
+
+  EXECUTABLE_DIR=$(dirname -- "$EXECUTABLE")
+  for ASSET in ${CLICKZETTA_RUNTIME_ASSETS.map(shellQuote).join(" ")}; do
+    [ -f "$EXECUTABLE_DIR/$ASSET" ] || return 1
+  done
+  if [ "$NPM_LAUNCHER" = 1 ]; then
+    # A version mismatch can make run.js select a different binary on its retry.
+    NATIVE_VERSION=$("$EXECUTABLE" --version 2>/dev/null) || return 1
+    [ "$NATIVE_VERSION" = "$VERSION" ] || return 1
+  fi
+)
+
 check_version() {
   EXISTING_PATH=$(command -v cz-cli 2>/dev/null || true)
   if [ -z "$EXISTING_PATH" ]; then
@@ -479,8 +579,12 @@ check_version() {
     exit 1
   fi
   if [ "$INSTALLED_VERSION" = "$VERSION" ]; then
-    echo "Version $VERSION already installed"
-    exit 0
+    if has_runtime_assets "$EXISTING_PATH"; then
+      echo "Version $VERSION already installed"
+      exit 0
+    fi
+    REPAIR_RUNTIME_ASSETS=1
+    echo "Reinstalling version $VERSION to restore runtime assets"
   fi
 }
 
@@ -533,6 +637,7 @@ platform() {
 
 main() {
   PLATFORM=$(platform)
+  REPAIR_RUNTIME_ASSETS=0
   check_version
 
   case "$PLATFORM" in
@@ -592,9 +697,22 @@ ${renderShellPlatformCase(platforms)}
   INSTALL_DIR="$INSTALL_DIR" \
   CZ_VERSION="$VERSION" \
   CZ_CHANNEL="$CHANNEL" \
+  CZ_REPAIR_RUNTIME_ASSETS="$REPAIR_RUNTIME_ASSETS" \
   NON_INTERACTIVE="\${NON_INTERACTIVE:-}" \
   SKIP_PATH_PROMPT="\${SKIP_PATH_PROMPT:-}" \
   sh "$EXTRACT_DIR/setup.sh"
+
+  if [ "$REPAIR_RUNTIME_ASSETS" = 1 ]; then
+    if ! has_runtime_assets "$INSTALL_DIR/$BINARY_NAME"; then
+      print_error "repair did not install a complete cz-cli at $INSTALL_DIR/$BINARY_NAME"
+      exit 1
+    fi
+    TARGET_BINARY=$(resolve_executable "$INSTALL_DIR/$BINARY_NAME")
+    PATH_BINARY=$(resolve_executable "$(command -v cz-cli 2>/dev/null)" || true)
+    if [ -n "$PATH_BINARY" ] && [ "$PATH_BINARY" != "$TARGET_BINARY" ]; then
+      echo "Warning: PATH still selects $PATH_BINARY. Use $TARGET_BINARY or put $INSTALL_DIR first on PATH." >&2
+    fi
+  fi
 }
 
 main

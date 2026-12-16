@@ -1,4 +1,4 @@
-import { abortable, delay } from "../abort.js"
+import { abortable, abortAfter, delay } from "../abort.js"
 import { requestRaw, type ClientOptions } from "../client.js"
 import { JobStatus, type JobID, type QueryResult, type ColumnSchema } from "./types.js"
 import { isFatalErrorCode, isRetryableErrorCode, isRetryableMessage, shouldResubmitWithNewJobId } from "./errors.js"
@@ -470,6 +470,18 @@ async function pollUntilTerminal(opts: ClientOptions, jobId: JobID, params: Poll
   const { jobTimeoutMs, cancelOnTimeout, timezone, maxRetries = Infinity, resubmitFn } = params
   const serviceInfo = normalizeServiceEndpoint(opts.context?.service ?? opts.baseUrl)
 
+  async function timeout(): Promise<never> {
+    if (cancelOnTimeout) {
+      try {
+        const { cancelJob } = await import("./cancel.js")
+        await cancelJob(opts, jobId)
+      } catch {
+        /* best-effort cancel */
+      }
+    }
+    throw new OperationalError(`Job ${jobId.id} timed out after ${jobTimeoutMs}ms`, { jobId: jobId.id })
+  }
+
   const requestBody = {
     getResultRequest: {
       jobId: {
@@ -495,15 +507,7 @@ async function pollUntilTerminal(opts: ClientOptions, jobId: JobID, params: Poll
     }
 
     if (jobTimeoutMs !== undefined && Date.now() - startTime > jobTimeoutMs) {
-      if (cancelOnTimeout) {
-        try {
-          const { cancelJob } = await import("./cancel.js")
-          await cancelJob(opts, jobId)
-        } catch {
-          /* best-effort cancel */
-        }
-      }
-      throw new OperationalError(`Job ${jobId.id} timed out after ${jobTimeoutMs}ms`, { jobId: jobId.id })
+      return timeout()
     }
 
     const raw = await requestRaw<LhJobResponse>(
@@ -567,12 +571,23 @@ async function pollUntilTerminal(opts: ClientOptions, jobId: JobID, params: Poll
 
     const hasEmbeddedData = (raw?.resultSet?.data?.data?.length ?? 0) > 0
     const hasLocation = raw?.resultSet?.location != null
-    if (!TERMINAL_STATES.has(state) && (hasEmbeddedData || hasLocation)) {
-      return parseJobResponse(raw, jobId, timezone)
-    }
+    if (TERMINAL_STATES.has(state) || hasEmbeddedData || hasLocation) {
+      if (!hasLocation || jobTimeoutMs === undefined) return parseJobResponse(raw, jobId, timezone, opts.signal)
 
-    if (TERMINAL_STATES.has(state)) {
-      return parseJobResponse(raw, jobId, timezone)
+      // Use the remaining polling budget. Larger delays overflow the runtime timer.
+      const remaining = jobTimeoutMs - (Date.now() - startTime)
+      if (remaining <= 0) return timeout()
+      if (remaining > 2_147_483_647) return parseJobResponse(raw, jobId, timezone, opts.signal)
+      const lease = abortAfter(remaining, opts.signal)
+      try {
+        return await abortable(parseJobResponse(raw, jobId, timezone, lease.signal), lease.signal)
+      } catch (error) {
+        opts.signal?.throwIfAborted()
+        if (lease.signal.aborted) return timeout()
+        throw error
+      } finally {
+        lease.dispose()
+      }
     }
 
     retryCount++

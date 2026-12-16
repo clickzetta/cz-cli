@@ -21,8 +21,24 @@ if [ ! -f "$SOURCE_BINARY" ]; then
 fi
 
 mkdir -p "$INSTALL_DIR" "$METADATA_DIR"
-cp "$SOURCE_BINARY" "$TARGET_BINARY"
-chmod +x "$TARGET_BINARY"
+if [ "${CZ_REPAIR_RUNTIME_ASSETS:-0}" = 1 ] && [ -L "$TARGET_BINARY" ]; then
+  if [ ! -f "$TARGET_BINARY" ]; then
+    print_error "repair destination symlink does not point to a file: $TARGET_BINARY"
+    exit 1
+  fi
+  # Stage on the destination filesystem so a failed copy leaves the link intact.
+  # Rename over the link so the replacement binary and its assets share a directory.
+  (
+    STAGING_DIR=$(mktemp -d "$INSTALL_DIR/.cz-cli-repair.XXXXXX")
+    trap 'rm -rf "$STAGING_DIR"' EXIT
+    cp "$SOURCE_BINARY" "$STAGING_DIR/binary"
+    chmod +x "$STAGING_DIR/binary"
+    mv -f "$STAGING_DIR/binary" "$TARGET_BINARY"
+  )
+else
+  cp "$SOURCE_BINARY" "$TARGET_BINARY"
+  chmod +x "$TARGET_BINARY"
+fi
 
 # Ship ClickZetta runtime assets beside the installed binary. The compiled cz-cli
 # resolves these from dirname(process.execPath) at runtime (see runtime-assets.ts
