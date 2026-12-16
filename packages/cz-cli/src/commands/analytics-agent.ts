@@ -2823,6 +2823,7 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
             },
           )
           .command("joins", "Manage domain join relations", (joins) => {
+            let joinRelations: Record<string, unknown>[]
             joins
               .wrap(100)
               .command(
@@ -2854,6 +2855,27 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                       "Join format: ID:TABLE.COLUMN=JOIN_ID:JOIN_TABLE.JOIN_COLUMN@RELATION. Read ID/table pairs from 'domain detail <domainId> --with-tables'. Never infer table names. Relation: n:1, 1:1, or 1:n. May be repeated.",
                   })
                   .option("domain-id", { type: "number", demandOption: true, describe: "Domain ID" })
+                  .middleware((argv) => {
+                    // Let the parser report arity, missing options, and nonnumeric IDs.
+                    if (y.parsed && y.parsed.error) return
+                    if (argv.join === undefined || argv["domain-id"] === undefined || Number.isNaN(argv["domain-id"])) return
+                    const format = typeof argv.format === "string" ? argv.format : "json"
+                    const rawJoins = Array.isArray(argv.join) ? argv.join : [argv.join]
+                    if (rawJoins.length === 0) {
+                      handledError("USAGE_ERROR", "At least one --join value is required", { format, exitCode: EXIT_USAGE_ERROR })
+                    }
+                    joinRelations = rawJoins.map((raw, index) => {
+                      try {
+                        return parseJoinFlag(String(raw))
+                      } catch (err) {
+                        handledError("USAGE_ERROR", `--join item ${index + 1}: ${err instanceof Error ? err.message : String(err)}`, {
+                          format,
+                          exitCode: EXIT_USAGE_ERROR,
+                        })
+                      }
+                    })
+                    positiveIntegerValue(argv["domain-id"], "--domain-id", format)
+                  }, /* applyBeforeValidation */ true)
                   .epilogue([
                     "HARD RULES:",
                     "  1. Run 'domain detail <domainId> --with-tables' and verify both ID/name pairs:",
@@ -2877,24 +2899,6 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
                 async (argv) => {
                   const format = typeof argv.format === "string" ? argv.format : "json"
                   const t0 = Date.now()
-                  const rawJoins = Array.isArray(argv["join"]) ? argv["join"] : [argv["join"]]
-                  if (rawJoins.length === 0) {
-                    error("USAGE_ERROR", "At least one --join value is required", { format, exitCode: EXIT_USAGE_ERROR })
-                    return
-                  }
-                  let joinRelations: Record<string, unknown>[]
-                  try {
-                    joinRelations = rawJoins.map((raw, index) => {
-                      try {
-                        return parseJoinFlag(String(raw))
-                      } catch (err) {
-                        throw new Error(`--join item ${index + 1}: ${err instanceof Error ? err.message : String(err)}`)
-                      }
-                    })
-                  } catch (err) {
-                    error("USAGE_ERROR", err instanceof Error ? err.message : String(err), { format, exitCode: EXIT_USAGE_ERROR })
-                    return
-                  }
                   try {
                     const ctx = await resolveAnalyticsContext(argv as Record<string, unknown>)
                     const payload = await requestAnalytics(argv as Record<string, unknown>, ROUTES.domainJoinApply, { joins: joinRelations }, {}, ctx)

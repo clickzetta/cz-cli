@@ -68,9 +68,10 @@ Read each dataset ID and canonical table name from `domain detail <domainId>
 --with-tables`; never infer names or add a view prefix. Values use
 `ID:TABLE.COLUMN=JOIN_ID:JOIN_TABLE.COLUMN@RELATION`, not JSON objects or arrays.
 Each occurrence requires one nonempty value, and the batch must contain at least
-one relation. Every value is parsed before any request; an invalid value reports
-its one-based `--join item N` position and stops the batch. Missing values are
-rejected by the CLI parser before HTTP.
+one relation. The CLI validates the batch and its domain and dataset IDs before
+checking for a configured profile. Invalid input exits with `USAGE_ERROR` (2).
+An invalid relation string reports its one-based `--join item N` position and
+stops the batch. The CLI parser rejects missing values.
 
 The following are CLI parsing expectations, not a verified backend contract.
 When `results` is present, the CLI expects exactly one result per input with a

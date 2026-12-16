@@ -30,6 +30,38 @@ test("top-level arity errors use the usage envelope and exit code", async () => 
   expect(JSON.parse(stdout).error.code).toBe("USAGE_ERROR")
 })
 
+const validJoin = "101:orders.user_id=202:users.id@n:1"
+test.each([
+  { label: "empty join value", args: ["--domain-id", "55", "--join", ""], message: "--join item 1" },
+  { label: "empty second join value", args: ["--domain-id", "55", "--join", validJoin, "--join", ""], message: "--join item 2" },
+  { label: "missing join value", args: ["--domain-id", "55", "--join"], message: "Not enough arguments following: join" },
+  { label: "invalid relation", args: ["--domain-id", "55", "--join", "101:orders.user_id=202:users.id@n:n"], message: "relation must be one of" },
+  { label: "invalid left dataset ID", args: ["--domain-id", "55", "--join", "0:orders.user_id=202:users.id@n:1"], message: "left datasetId must be a positive integer" },
+  { label: "invalid right dataset ID", args: ["--domain-id", "55", "--join", "101:orders.user_id=2.5:users.id@n:1"], message: "right datasetId must be a positive integer" },
+  { label: "invalid domain ID", args: ["--domain-id", "0", "--join", validJoin], message: "--domain-id must be a positive integer" },
+  { label: "valid join", args: ["--domain-id", "55", "--join", validJoin], message: undefined },
+])("domain joins apply with no profile handles $label", async ({ args, message }) => {
+  const home = mkdtempSync(join(tmpdir(), "cz-join-no-profile-"))
+  try {
+    const child = Bun.spawn([
+      process.execPath, "src/main.ts", "analytics-agent", "domain", "joins", "apply", "--format", "json", ...args,
+    ], {
+      cwd: join(import.meta.dir, ".."),
+      env: { HOME: home, CLICKZETTA_TEST_HOME: home, CLICKZETTA_DISABLE_AUTOUPDATE: "1" },
+      stdout: "pipe", stderr: "pipe",
+    })
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect(code, stdout + stderr).toBe(message ? 2 : 1)
+    const output = JSON.parse(stdout)
+    expect(output.error.code).toBe(message ? "USAGE_ERROR" : "NO_PROFILE")
+    if (message) expect(output.error.message).toContain(message)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test.each([
   { args: ["sql", "SELECT 1"], flag: "params", missing: "--variable" },
   { args: ["analytics-agent", "domain", "joins", "apply", "--domain-id", "55"], flag: "param", missing: "--join" },
