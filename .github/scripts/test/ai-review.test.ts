@@ -654,9 +654,11 @@ test("root Markdown with spaces skips review while AGENTS.md and CLAUDE.md trigg
   expect(hasReviewablePaths(spacedRootDoc + opencodeToolDiff)).toBe(true)
 
   const workflow = await Bun.file(new URL("../../workflows/claude-review.yml", import.meta.url)).text()
+  expect(workflow).not.toContain("pull_request_target")
+  expect(workflow).toContain("\n  pull_request:\n")
   expect(workflow).not.toContain("\n    paths:")
   expect(workflow).not.toContain("\n    paths-ignore:")
-  expect(workflow).toContain("ref: ${{ github.sha }}")
+  expect(workflow).toContain("ref: ${{ github.event.pull_request.base.ref || github.sha }}")
   expect(workflow.indexOf("hasReviewablePaths")).toBeGreaterThan(0)
   expect(workflow.indexOf("hasReviewablePaths")).toBeLessThan(workflow.indexOf("Install pinned Codex CLI"))
   expect(workflow).toContain("if: steps.identity.outputs.skip_docs_only != 'true'")
