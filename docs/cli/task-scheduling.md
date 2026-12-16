@@ -31,7 +31,9 @@ passed to the parser. A missing or unreadable script returns `INVALID_RESPONSE`
 before lineage parsing or any configuration or content write.
 
 With `task save-config --param key=value`, parameter names must contain a
-non-whitespace character. Ordinary overrides keep existing IDs and other
+non-whitespace character. Pass `--param-type key=manual|system|auto` alongside
+`--param` or standalone to set an explicit `paramType` while preserving the
+existing or supplied parameter expression. Ordinary overrides keep existing IDs and other
 metadata, and unrelated parameters are preserved. Attempts to override an
 encrypted or referenced parameter fail before either configuration or content
 is saved. Conflicting top-level and nested draft parameter lists also stop both

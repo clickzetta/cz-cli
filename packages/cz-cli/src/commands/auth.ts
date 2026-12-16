@@ -1,12 +1,13 @@
 import type { Argv } from "yargs"
-import { readFileSync, mkdirSync, writeFileSync, renameSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { parse as parseTOML, stringify as stringifyTOML } from "smol-toml"
+import { parse as parseTOML } from "smol-toml"
 import { commandGroup } from "../command-group.js"
 import type { GlobalArgs } from "../cli.js"
 import { success, error } from "../output/index.js"
 import { buildLoginCommand } from "./login.js"
+import { mutateProfilesFile } from "../connection/profile-store.js"
 import * as Profile from "../connection/profile-context.js"
 
 /**
@@ -63,27 +64,37 @@ function loadFullFile(): Record<string, unknown> {
   }
 }
 
-function saveFullFile(data: Record<string, unknown>): void {
-  const path = profilesPath()
-  mkdirSync(join(path, ".."), { recursive: true })
-  const tmp = `${path}.tmp`
-  writeFileSync(tmp, stringifyTOML(data), { mode: 0o600 })
-  renameSync(tmp, path)
-}
-
 interface OAuthEntry {
   expire_time_ms?: number
   obtained_at?: number
+  refresh_token?: string
   [k: string]: unknown
 }
 
-/** Milliseconds until a token expires; negative if already expired. */
+/** Milliseconds until an access token expires; negative if already expired. */
 function msUntilExpiry(entry: OAuthEntry | undefined): number | undefined {
   if (!entry) return undefined
   const dur = typeof entry.expire_time_ms === "number" ? entry.expire_time_ms : undefined
   const obtained = typeof entry.obtained_at === "number" ? entry.obtained_at : undefined
   if (dur === undefined || obtained === undefined || dur === 0) return undefined
   return obtained + dur - Date.now()
+}
+
+function hasRefreshToken(entry: OAuthEntry | undefined): boolean {
+  return typeof entry?.refresh_token === "string" && entry.refresh_token.trim().length > 0
+}
+
+/**
+ * Whether an OAuth session itself is expired and requires interactive sign-in.
+ *
+ * A short-lived access_token expiring while a refresh_token is stored does NOT
+ * expire the session — the SDK rotates the token automatically on the next
+ * command. Reporting `expired: true` there misleads users and agents into
+ * running `cz-cli auth login` after every access-token TTL window.
+ */
+function isSessionExpired(remaining: number | undefined, renewable: boolean): boolean | null {
+  if (renewable) return false
+  return remaining !== undefined ? remaining <= 0 : null
 }
 
 /**
@@ -152,40 +163,52 @@ interface LogoutArgs extends GlobalArgs {
 function runLogout(argv: LogoutArgs): void {
   const format = argv.format
   try {
-    const data = loadFullFile()
-    const oauth = (data.oauth ?? {}) as Record<string, unknown>
-    const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
     const name = argv.name
-
-    const hadToken = name in oauth
-    // Profiles that point at this session.
-    const linked = Object.keys(profiles).filter((p) => profiles[p]?.oauth === name)
-
-    if (!hadToken && linked.length === 0) {
+    if (!existsSync(profilesPath())) {
       return error("SESSION_NOT_FOUND", `No auth session '${name}' (no [oauth.${name}] and no profiles reference it)`, { format })
     }
 
-    // Remove the shared token section.
-    if (hadToken) delete oauth[name]
-    data.oauth = oauth
-
-    // Remove the linked profiles unless the caller opted to keep them.
+    let hadToken = false
     const removedProfiles: string[] = []
-    if (!argv["keep-profiles"]) {
-      for (const p of linked) {
-        delete profiles[p]
-        removedProfiles.push(p)
-      }
-      // Fix up default_profile if it was one of the removed ones.
-      if (typeof data.default_profile === "string" && removedProfiles.includes(data.default_profile)) {
-        const remaining = Object.keys(profiles)
-        if (remaining.length > 0) data.default_profile = remaining[0]
-        else delete data.default_profile
-      }
-    }
-    data.profiles = profiles
+    let notFound = false
+    mutateProfilesFile((data) => {
+      const oauth = (data.oauth ?? {}) as Record<string, unknown>
+      const profiles = (data.profiles ?? {}) as Record<string, Record<string, unknown>>
 
-    saveFullFile(data)
+      hadToken = name in oauth
+      // Profiles that point at this session.
+      const linked = Object.keys(profiles).filter((p) => profiles[p]?.oauth === name)
+
+      if (!hadToken && linked.length === 0) {
+        notFound = true
+        return undefined
+      }
+
+      // Remove the shared token section.
+      if (hadToken) delete oauth[name]
+      data.oauth = oauth
+
+      // Remove the linked profiles unless the caller opted to keep them.
+      if (!argv["keep-profiles"]) {
+        for (const p of linked) {
+          delete profiles[p]
+          removedProfiles.push(p)
+        }
+        // Fix up default_profile if it was one of the removed ones.
+        if (typeof data.default_profile === "string" && removedProfiles.includes(data.default_profile)) {
+          const remaining = Object.keys(profiles)
+          if (remaining.length > 0) data.default_profile = remaining[0]
+          if (remaining.length === 0) delete data.default_profile
+        }
+      }
+      data.profiles = profiles
+      return data
+    })
+
+    if (notFound) {
+      return error("SESSION_NOT_FOUND", `No auth session '${name}' (no [oauth.${name}] and no profiles reference it)`, { format })
+    }
+
     success(
       {
         logged_out: true,
@@ -210,15 +233,17 @@ function runList(argv: GlobalArgs): void {
     const activeSession = activeProfile ? (profiles[activeProfile]?.oauth as string | undefined) : undefined
 
     const sessions = Object.keys(oauth).map((name) => {
+      const entry = oauth[name]
       const linked = Object.keys(profiles).filter((p) => profiles[p]?.oauth === name)
-      const remaining = msUntilExpiry(oauth[name])
+      const remaining = msUntilExpiry(entry)
+      const renewable = hasRefreshToken(entry)
       return {
         session: name,
         active: name === activeSession,
         profiles: linked,
         profile_count: linked.length,
         expires_in_ms: remaining ?? null,
-        expired: remaining !== undefined ? remaining <= 0 : null,
+        expired: isSessionExpired(remaining, renewable),
       }
     })
 
@@ -255,19 +280,24 @@ function runStatus(argv: GlobalArgs): void {
       )
     }
     const profile = profiles[activeProfile]
-    const session = typeof profile.oauth === "string" ? profile.oauth : undefined
-    const remaining = session ? msUntilExpiry(oauth[session]) : undefined
+    const session = typeof profile.oauth === "string" && profile.oauth.length > 0 ? profile.oauth : undefined
+    const entry = session ? oauth[session] : undefined
+    const sessionPresent = Boolean(session && entry !== undefined)
+    const remaining = sessionPresent ? msUntilExpiry(entry) : undefined
+    const renewable = sessionPresent && hasRefreshToken(entry)
 
     success(
       {
-        logged_in: Boolean(session),
+        logged_in: sessionPresent,
         active_profile: activeProfile,
         session: session ?? null,
         instance: typeof profile.instance === "string" ? profile.instance : null,
         workspace: typeof profile.workspace === "string" ? profile.workspace : null,
         service: typeof profile.service === "string" ? profile.service : null,
         expires_in_ms: remaining ?? null,
-        expired: remaining !== undefined ? remaining <= 0 : null,
+        access_token_expired: remaining !== undefined ? remaining <= 0 : null,
+        renewable,
+        expired: sessionPresent ? isSessionExpired(remaining, renewable) : null,
       },
       { format },
     )

@@ -160,6 +160,7 @@ export function resolveConnectionConfig(cliArgs: Partial<CliArgs> = {}): Connect
     // Profiles sharing an OAuth store also share its stable cache identity;
     // distinct OAuth logins must not collide merely by instance name.
     if (hasOAuthPointer) cfg.cacheKey = oauthPointer
+    if (!hasOAuthPointer && profileName) cfg.cacheKey = `inline:${profileName}`
   }
 
   return cfg

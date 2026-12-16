@@ -1,0 +1,30 @@
+{
+  "source_datasource_name": "pg17",
+  "source_ds_type": "postgresql",
+  "sink_datasource_name": "LAKEHOUSE_wanxin_test_08",
+  "sink_schema": "public",
+  "virtual_tables": [
+    {
+      "target_schema": "public",
+      "target_table": "test_cdc_merged",
+      "rules": [
+        {
+          "schema_filter": {
+            "condition": "equals",
+            "value": "public"
+          },
+          "table_filter": {
+            "condition": "equals",
+            "value": "test_cdc"
+          }
+        }
+      ]
+    }
+  ],
+  "source_event_types": [
+    "c",
+    "u",
+    "d"
+  ],
+  "vc": "SYNC_VC"
+}

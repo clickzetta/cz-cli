@@ -22,6 +22,12 @@ export function normalizeLlmBaseUrl(provider: string, url: string | undefined) {
  *
  * Asking the catalog first makes the verdicts agree — the probe uses a model the
  * gateway just said it has, which is exactly the set the TUI's picker is built from.
+ * The TUI's catalog merges two lists (opencode provider.ts clickzettaModelIDs): the
+ * default `/models` list names OpenAI-protocol models, and the list asked with
+ * `anthropic-version` names the Claude models. A key served only Claude leaves the
+ * default list empty, so the Anthropic list is asked next. Only a Claude id is taken
+ * from it, because that is the id buildLlmProbeRequest sends to `/messages`, the one
+ * protocol such a key is served on.
  * Best-effort: any failure returns undefined and the caller keeps the old default, so
  * the diagnostic never gets worse than before. The URL is built from the same
  * normalizer every other reader uses; opencode's discovery loop carries its own copy
@@ -31,18 +37,38 @@ export function normalizeLlmBaseUrl(provider: string, url: string | undefined) {
 export async function firstClickzettaModel(baseUrl: string | undefined, apiKey: string): Promise<string | undefined> {
   const base = normalizeLlmBaseUrl("clickzetta", baseUrl)
   if (!base) return undefined
-  try {
-    const response = await fetch(`${base}/models`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${apiKey}` },
-    })
-    if (!response.ok) return undefined
-    const body = (await response.json()) as { data?: Array<{ id?: unknown }> }
-    for (const entry of body.data ?? []) if (typeof entry?.id === "string") return entry.id
-    return undefined
-  } catch {
-    return undefined
+  const openai = await listClickzettaModels(base, apiKey, {}).catch(() => [])
+  if (openai[0]) return openai[0]
+  const anthropic = await listClickzettaModels(base, apiKey, { "anthropic-version": "2023-06-01" }).catch(() => [])
+  return anthropic.find((id) => id.toLowerCase().includes("claude"))
+}
+
+export async function discoverClickzettaModels(baseUrl: string | undefined, apiKey: string) {
+  const base = normalizeLlmBaseUrl("clickzetta", baseUrl)
+  if (!base) throw new Error("The selected ClickZetta LLM has no gateway URL.")
+  const results = await Promise.allSettled([
+    listClickzettaModels(base, apiKey, {}),
+    listClickzettaModels(base, apiKey, { "anthropic-version": "2023-06-01" }),
+  ])
+  const available = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : [])
+  if (available.length === 0) {
+    const failure = results.find((result) => result.status === "rejected")
+    throw failure?.reason ?? new Error("The gateway model catalog could not be read.")
   }
+  return [...new Set(available.flat())]
+}
+
+async function listClickzettaModels(base: string, apiKey: string, headers: Record<string, string>) {
+  const response = await fetch(`${base}/models`, {
+    method: "GET",
+    headers: { ...headers, Authorization: `Bearer ${apiKey}` },
+    signal: AbortSignal.timeout(15_000),
+    redirect: "error",
+  })
+  if (!response.ok) throw new Error(`Gateway model catalog request failed (HTTP ${response.status}).`)
+  const body = await response.json() as { data?: Array<{ id?: unknown }> } | null
+  if (!Array.isArray(body?.data)) throw new Error("The gateway returned an invalid model catalog.")
+  return body.data.flatMap((entry) => (typeof entry?.id === "string" ? [entry.id] : []))
 }
 
 export interface LlmProbe {
@@ -125,6 +151,28 @@ export function buildLlmProbeRequest(provider: string, baseUrl: string | undefin
 
   const normalized = normalizeLlmBaseUrl(provider, baseUrl)
   if (!normalized) return undefined
+  // The ClickZetta gateway serves Claude models on Anthropic Messages only (chat
+  // completions answers GATEWAY_NO_UPSTREAM_CANDIDATES), the protocol opencode's
+  // discovery asks them on (provider.ts clickzettaModelProtocol). The gateway
+  // authenticates with the Bearer virtual key on this path too.
+  if (provider === "clickzetta" && probeModel.toLowerCase().includes("claude")) {
+    return {
+      url: normalized + "/messages",
+      method: "POST",
+      kind: "chat.completions",
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({
+        model: probeModel,
+        max_tokens: 1,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    }
+  }
   return {
     url: normalized + "/chat/completions",
     method: "POST",

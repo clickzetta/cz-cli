@@ -81,14 +81,21 @@ describe("the token store is gated on an OAuth identity, not on `instance`", () 
     expect(cfg.cacheKey).toBe("robert")
   })
 
-  test("a pre-migration inline oauth subtable still attaches the store", () => {
+  test("a pre-migration inline oauth subtable still attaches the store and isolates its cacheKey", () => {
     // Legacy shape: the token lived at [profiles.czcli.oauth.<key>]. It is a real
-    // OAuth identity, so it must keep working until migrateInlineOAuthTokens runs.
+    // OAuth identity, so it must keep working until migrateInlineOAuthTokens runs,
+    // and two inline profiles on the same instance must not collide in memory.
     saveProfiles({
-      czcli: { instance: "clickzetta", service: "s", oauth: { inst: { access_token: "t" } } },
+      czcli: { instance: "clickzetta", service: "s", oauth: { inst: { access_token: "t1" } } },
+      sibling: { instance: "clickzetta", service: "s", oauth: { inst: { access_token: "t2" } } },
     })
 
-    expect(resolveConnectionConfig({ profile: "czcli" }).tokenStore).toBeDefined()
+    const first = resolveConnectionConfig({ profile: "czcli" })
+    const second = resolveConnectionConfig({ profile: "sibling" })
+    expect(first.tokenStore).toBeDefined()
+    expect(second.tokenStore).toBeDefined()
+    expect(first.cacheKey).toBe("inline:czcli")
+    expect(second.cacheKey).toBe("inline:sibling")
   })
 
   test("an OAuth profile with NO instance still gets the store", () => {

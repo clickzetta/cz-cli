@@ -33,6 +33,7 @@ export * from "./studio/execute.js"
 export * from "./studio/folder.js"
 export * from "./studio/schedule.js"
 export * from "./studio/workspace-params.js"
+export * from "./studio/task-group.js"
 export * from "./studio/dqc.js"
 export * from "./workspace/workspace.js"
 export * from "./headers.js"
@@ -49,3 +50,5 @@ export const paramstyle = "qmark"
 export { czStruct } from "./sql/converter.js"
 
 export { abortable, abortAfter } from "./abort.js"
+
+export * from "./studio/cdc.js"

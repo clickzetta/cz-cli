@@ -3,7 +3,7 @@ import { commandGroup } from "../command-group.js"
 import { JobStatus } from "@clickzetta/sdk"
 import type { GlobalArgs } from "../cli.js"
 import { success, error } from "../output/index.js"
-import { loadProfiles, saveProfiles } from "../connection/profile-store.js"
+import { loadProfiles, mutateProfilesFile, type ProfileEntry } from "../connection/profile-store.js"
 import * as Profile from "../connection/profile-context.js"
 import { logOperation } from "../logger.js"
 import { getExecContext, execSql, isQueryResult, classifyExecError } from "./exec.js"
@@ -79,46 +79,7 @@ export function registerWorkspaceCommand(cli: Argv<GlobalArgs>): void {
           const format = argv.format
           const name = argv.name as string
           const schemaVal = argv.schema as string | undefined
-          if (argv.persist) {
-            try {
-              const profiles = loadProfiles()
-              // Profile.current() (CZ_PROFILE, falling back to profiles.toml's
-              // default_profile) is the single semantic source for "which profile is
-              // active" — see its own docstring. The old fallback here
-              // (getDefaultProfileName() ?? Object.keys(profiles)[0]) skipped
-              // CZ_PROFILE entirely, so a `-p other` invocation with --no-persist-arg
-              // could WRITE workspace/schema into a different profile than the one
-              // the rest of the command actually queried against. Falling further to
-              // "the first profile in the file" when even the default is unset is
-              // worse here than on a read path: this persists a mutation into
-              // profiles.toml, and Profile.current()'s own contract is that an
-              // undefined result means "no profile configured", not "guess one".
-              const profileName = argv.profile ?? Profile.current()
-              if (!profileName) {
-                error("PROFILE_NOT_FOUND", "No profile is active. Pass -p <profile> or set default_profile in profiles.toml.", { format })
-                return
-              }
-              if (!profiles[profileName]) {
-                error("PROFILE_NOT_FOUND", `Profile '${profileName}' not found. Create a profile first.`, { format })
-                return
-              }
-              profiles[profileName].workspace = name
-              if (schemaVal) profiles[profileName].schema = schemaVal
-              saveProfiles(profiles)
-              logOperation("workspace use", { ok: true })
-              success(
-                {
-                  message: `Switched to workspace '${name}' and updated profile '${profileName}'`,
-                  workspace: name,
-                  schema: schemaVal ?? (profiles[profileName].schema as string | undefined) ?? "public",
-                },
-                { format },
-              )
-            } catch (err) {
-              const { code: _ec, message: _em, aiMessage: _ea } = classifyExecError(err)
-              error(_ec, _em, { format, ...(_ea && { aiMessage: _ea }) })
-            }
-          } else {
+          if (!argv.persist) {
             const schemaName = schemaVal ?? "public"
             logOperation("workspace use", { ok: true })
             success(
@@ -130,6 +91,55 @@ export function registerWorkspaceCommand(cli: Argv<GlobalArgs>): void {
               },
               { format },
             )
+            return
+          }
+          try {
+            // Profile.current() (CZ_PROFILE, falling back to profiles.toml's
+            // default_profile) is the single semantic source for "which profile is
+            // active" — see its own docstring. Falling further to "the first profile
+            // in the file" when even the default is unset is worse here than on a
+            // read path: this persists a mutation into profiles.toml, and
+            // Profile.current()'s own contract is that an undefined result means "no
+            // profile configured", not "guess one".
+            const profileName = argv.profile ?? Profile.current()
+            if (!profileName) {
+              error("PROFILE_NOT_FOUND", "No profile is active. Pass -p <profile> or set default_profile in profiles.toml.", { format })
+              return
+            }
+            if (!loadProfiles()[profileName]) {
+              error("PROFILE_NOT_FOUND", `Profile '${profileName}' not found. Create a profile first.`, { format })
+              return
+            }
+            let missing = false
+            let resolvedSchema = schemaVal ?? "public"
+            mutateProfilesFile((data) => {
+              const profiles = (data.profiles ?? {}) as Record<string, ProfileEntry>
+              if (!profiles[profileName]) {
+                missing = true
+                return undefined
+              }
+              profiles[profileName].workspace = name
+              if (schemaVal) profiles[profileName].schema = schemaVal
+              resolvedSchema = schemaVal ?? (profiles[profileName].schema as string | undefined) ?? "public"
+              data.profiles = profiles
+              return data
+            })
+            if (missing) {
+              error("PROFILE_NOT_FOUND", `Profile '${profileName}' not found. Create a profile first.`, { format })
+              return
+            }
+            logOperation("workspace use", { ok: true })
+            success(
+              {
+                message: `Switched to workspace '${name}' and updated profile '${profileName}'`,
+                workspace: name,
+                schema: resolvedSchema,
+              },
+              { format },
+            )
+          } catch (err) {
+            const { code: _ec, message: _em, aiMessage: _ea } = classifyExecError(err)
+            error(_ec, _em, { format, ...(_ea && { aiMessage: _ea }) })
           }
         },
       )
