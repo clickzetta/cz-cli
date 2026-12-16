@@ -1,6 +1,6 @@
 import { requireWriteApproval } from "./write-approval.js"
 import type { Argv } from "yargs"
-import { readFileSync, openSync, readSync, closeSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { analyzeSql, isLexicalSqlSetting, isReadonlySqlSetting, splitSql, JobStatus, requestRaw, getCurrentUser, type JobID, type QueryResult } from "@clickzetta/sdk"
 import type { GlobalArgs } from "../cli.js"
 import { success, successRows, error, handledError, renderOutput, renderErrorOutput, EXIT_BIZ_ERROR } from "../output/index.js"
@@ -238,7 +238,7 @@ async function applyUseStatement(
   return true
 }
 
-function resolveSql(argv: SqlArgs): string {
+async function resolveSql(argv: SqlArgs): Promise<string> {
   // Priority is the one this command's own --help documents:
   //   positional > -e/--execute > -f/--file > --stdin
   // It used to read --file first, so `cz-cli sql "select 1" -f other.sql` silently
@@ -288,17 +288,7 @@ function resolveSql(argv: SqlArgs): string {
       )
     }
   }
-  if (argv.stdin || !process.stdin.isTTY) {
-    const chunks: Buffer[] = []
-    const fd = openSync("/dev/stdin", "r")
-    const buf = Buffer.alloc(4096)
-    let n: number
-    while ((n = readSync(fd, buf)) > 0) {
-      chunks.push(buf.subarray(0, n))
-    }
-    closeSync(fd)
-    return Buffer.concat(chunks).toString("utf-8")
-  }
+  if (argv.stdin || !process.stdin.isTTY) return Bun.stdin.text()
   error("MISSING_SQL", "No SQL provided. Use positional arg, -e, -f, or pipe via stdin.", {
     exitCode: 2,
     aiMessage: 'Provide SQL as a positional argument: cz-cli sql "SELECT ..."',
@@ -637,7 +627,7 @@ async function handler(argv: SqlArgs): Promise<void> {
     return
   }
 
-  let sql = resolveSql(argv)
+  let sql = await resolveSql(argv)
   if (argv.variable && argv.variable.length > 0) {
     sql = applyVariables(sql, parseKvPairs(argv.variable))
   }
