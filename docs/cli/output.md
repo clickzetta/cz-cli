@@ -9,6 +9,8 @@ cz-cli 的输出同时给人和脚本、Agent 用，格式、错误结构和退�
 
 新增命令或错误时复用 `success`、`error`、`handledError`，不要自己拼 JSON 或直接写 stdout；新增错误码时同步更新调用方会解析的地方（skill 文档、guide）。
 
+Missing option values rejected by yargs arity validation use `USAGE_ERROR` and exit `2`, including incomplete repeated `--join` flags. Unexpected command execution exceptions retain `INTERNAL_ERROR` and exit `1`.
+
 ## Ad-hoc execution outcomes
 
 `task execute` returns a `data` object alongside an error when submission has started. It contains `task_id`, `submission_status` (`submitted` or `unknown`), `execution_status`, and `run_id` when available. JSON consumers must retain these fields even when the process exits with code 1.
