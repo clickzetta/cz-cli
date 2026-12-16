@@ -1,0 +1,21 @@
+{
+  "sync_type": "multi",
+  "source_datasource_name": "xl_test_mysql8",
+  "source_ds_type": "mysql",
+  "sink_datasource_name": "LAKEHOUSE_wanxin_test_08",
+  "sink_schema": "public",
+  "source_schema": "public",
+  "source_tables": [
+    "all_type_pk"
+  ],
+  "naming": {
+    "schema_mode": "specified",
+    "table_mode": "mirror"
+  },
+  "source_event_types": [
+    "c",
+    "u",
+    "d"
+  ],
+  "vc": "SYNC_VC"
+}

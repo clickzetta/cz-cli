@@ -56,8 +56,12 @@ their IDs, metadata, and unrelated entries. The content-save endpoint stores the
 parameters with the latest draft script, including changes saved during polling.
 The refresh and write are separate requests, so an edit between those requests
 can still race with the save.
-A run end time with an unconfirmed status, an unreadable or conflicting draft,
-a protected override on refresh, or a failed save after execution yields
-`SAVE_PARAMS_FAILED` with the run ID, execution status, and `params_saved: false`
-in JSON. A known run failure yields `EXECUTE_FAILED`. A confirmed save reports
-`params_saved: true`.
+If Studio returns an end time with an absent or nonterminal status, the CLI
+keeps polling. If the wait expires, it reports `EXECUTE_TIMEOUT` with the run ID,
+last observed status, and `params_saved: false`. Inspect the existing run
+before taking any further submission action.
+
+An unreadable or conflicting draft, a protected override on refresh, or a
+failed save after execution yields `SAVE_PARAMS_FAILED` with the run ID,
+execution status, and `params_saved: false` in JSON. A known run failure yields
+`EXECUTE_FAILED`. A confirmed save reports `params_saved: true`.

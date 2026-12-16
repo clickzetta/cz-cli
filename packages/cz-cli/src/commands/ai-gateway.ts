@@ -1,6 +1,6 @@
 import type { Argv } from "yargs"
 import { commandGroup } from "../command-group.js"
-import { studioRequest, request, type StudioConfig, type ApiResponse } from "@clickzetta/sdk"
+import { studioRequest, request, ClickZettaApiError, InterfaceError, type StudioConfig, type ApiResponse } from "@clickzetta/sdk"
 import type { GlobalArgs } from "../cli.js"
 import { success, error, handledError, isHandledCliError } from "../output/index.js"
 import { logOperation } from "../logger.js"
@@ -11,7 +11,7 @@ import { readProfileEntry } from "../connection/profile-store.js"
 import { readLlmEntries, writeLlmEntries } from "../llm/native-config.js"
 import { classifyClickzettaEntry } from "../llm/clickzetta-entry.js"
 import { CLICKZETTA_DEFAULT_GATEWAY_URL } from "../llm/clickzetta-provider.js"
-import { buildLlmProbeRequest, firstClickzettaModel, normalizeLlmBaseUrl } from "../llm/probe.js"
+import { buildLlmProbeRequest, discoverClickzettaModels, firstClickzettaModel, normalizeLlmBaseUrl } from "../llm/probe.js"
 import { formatClickzettaQuota, parseClickzettaQuota, rewriteClickzettaGatewayError } from "../llm/gateway-error.js"
 
 // ── AIGW admin API paths ────────────────────────────────────────────────────
@@ -60,18 +60,60 @@ async function gwRequest<T>(sc: StudioConfig, path: string, body: unknown): Prom
   return resp
 }
 
-/** Try to resolve a virtual key from a ClickZetta LLM in ~/.clickzetta/llm.json.
- *  Prefers the entry opencode has active (config.model's provider prefix); falls
- *  back to the first clickzetta entry. cz_change: no default_llm concept anymore. */
-function resolveDefaultKey(): string | undefined {
-  const { llm, model } = readLlmEntries()
-  const activeEntry = typeof model === "string" && model.includes("/") ? model.split("/")[0] : undefined
-  if (activeEntry) {
-    const entry = llm[activeEntry]
-    if (entry?.provider === "clickzetta" && entry.api_key) return entry.api_key
+function modelListEntry(ref?: string) {
+  const { llm } = readLlmEntries()
+  if (ref !== undefined) {
+    const match = llm[ref]?.provider === "clickzetta"
+      ? [ref, llm[ref]] as const
+      : Object.entries(llm).find(([, entry]) => entry.provider === "clickzetta" && entry.api_key === ref)
+    if (!match) return undefined
+    return { name: match[0], ...match[1] }
   }
-  const firstClickzetta = Object.values(llm).find((e) => e.provider === "clickzetta" && e.api_key)
-  return firstClickzetta?.api_key
+  const resolved = classifyClickzettaEntry()
+  if (resolved.kind === "clickzetta") return { name: resolved.name, ...llm[resolved.name]! }
+  throw new Error("Select a ClickZetta LLM in llm.json or pass its entry name to `cz-cli ai-gateway model list <entry>`.")
+}
+
+async function gatewayModelPage(entry: NonNullable<ReturnType<typeof modelListEntry>>, page: number, pageSize: number) {
+  if (!entry.api_key) throw new Error(`ClickZetta LLM '${entry.name}' has no API key.`)
+  const ids = await discoverClickzettaModels(entry.base_url ?? CLICKZETTA_DEFAULT_GATEWAY_URL, entry.api_key)
+  return {
+    data: ids.slice((page - 1) * pageSize, page * pageSize).map((id) => ({
+      modelIdentifier: id,
+      modelName: id,
+      modelDesc: "",
+    })),
+    count: ids.length,
+    source: `Using LLM '${entry.name}' at ${normalizeLlmBaseUrl("clickzetta", entry.base_url ?? CLICKZETTA_DEFAULT_GATEWAY_URL)}.`,
+  }
+}
+
+async function modelListPage(argv: Partial<GlobalArgs> & { ref?: string }, page: number, pageSize: number) {
+  const entry = modelListEntry(argv.ref)
+  if (argv.ref === undefined) return gatewayModelPage(entry!, page, pageSize)
+  try {
+    const sc = await getGatewayContext(argv)
+    const key = argv.ref.startsWith("ck-") || argv.ref.length >= 40
+      ? argv.ref
+      : await resolveKeyId(sc, argv.ref)
+          .then(async (id) => String((await gwRequest<string>(sc, `${API.GET}?id=${id}`, {})).data))
+          .catch((err: unknown) => {
+            if (err instanceof InterfaceError && err.code === "GATEWAY_KEY_NOT_FOUND" && !entry) return argv.ref!
+            throw err
+          })
+    const response = await gwRequest<unknown>(sc, API.MODEL_LIST, {
+      virtualKey: key,
+      pageIndex: page,
+      pageSize,
+    })
+    const data = Array.isArray(response.data) ? response.data as Dict[] : []
+    if (data.length > 0 || (response.count ?? 0) > 0 || !entry) return { ...response, data, source: undefined }
+  } catch (err) {
+    const missingKey = err instanceof InterfaceError && err.code === "GATEWAY_KEY_NOT_FOUND"
+    const missingRoute = err instanceof ClickZettaApiError && (err.statusCode === 404 || err.code === "404")
+    if (!entry || (!missingKey && !missingRoute)) throw err
+  }
+  return gatewayModelPage(entry, page, pageSize)
 }
 
 /**
@@ -151,7 +193,7 @@ async function resolveKeyId(sc: GatewayContext, ref: string): Promise<number> {
     return masked.startsWith(prefix) && masked.endsWith(suffix)
   })
   if (keyMatch?.id != null) return Number(keyMatch.id)
-  throw new Error(`Virtual key '${ref}' not found by alias or key value.`)
+  throw new InterfaceError("Virtual key not found by alias or key value.", { code: "GATEWAY_KEY_NOT_FOUND" })
 }
 
 function normalizeKey(k: Dict): Dict {
@@ -796,7 +838,7 @@ export function registerGatewayCommand(cli: Argv<GlobalArgs>): void {
           "List AIGW models available to a virtual key",
           (y) =>
             y
-              .positional("ref", { type: "string", describe: "Virtual key value or alias (alias auto-resolves to key value)" })
+              .positional("ref", { type: "string", describe: "Virtual key value, alias, or LLM entry. Defaults to the active LLM and its gateway URL." })
               .option("page", { type: "number", default: 1, describe: "Page number" })
               .option("page-size", { type: "number", default: DEFAULT_MODEL_PAGE_SIZE, describe: "Items per page when --no-limit is used" })
               .option("limit", { type: "number", default: DEFAULT_MODEL_LIMIT, describe: "Max models to return. Use --limit N to adjust or --no-limit to remove the default cap." }),
@@ -805,45 +847,30 @@ export function registerGatewayCommand(cli: Argv<GlobalArgs>): void {
             const t0 = Date.now()
             try {
               setGatewayDebug(!!argv.debug)
-              const sc = await getGatewayContext(argv)
-              let key = argv.ref ?? resolveDefaultKey()
-              if (!key) {
-                error("USAGE_ERROR", "No virtual key provided and no ClickZetta agent LLM is configured in ~/.clickzetta/llm.json. Usage: cz-cli ai-gateway model list <key-or-alias>", { format, exitCode: 2 })
-                return
-              }
-              // If key looks like an alias (short, no dashes pattern of real keys), resolve to plaintext value
-              if (!key.startsWith("ck-") && !key.includes("*") && key.length < 40) {
-                try {
-                  const id = await resolveKeyId(sc, key)
-                  const keyResp = await gwRequest<string>(sc, `${API.GET}?id=${id}`, {})
-                  key = String(keyResp.data)
-                } catch {}
-              }
-              if (key.includes("*")) {
+              if (argv.ref?.includes("*")) {
                 error("USAGE_ERROR", "Masked key value detected (contains ****). Use the full plaintext key, or run `cz-cli ai-gateway key get <alias>` to reveal it.", { format, exitCode: 2 })
                 return
               }
               const modelLimit = Number(argv.limit)
               const pageSize = modelLimit === 0 ? Number(argv["page-size"]) : modelLimit
-              const resp = await gwRequest<unknown>(sc, API.MODEL_LIST, {
-                virtualKey: key,
-                pageIndex: argv.page,
-                pageSize,
-              })
-              const raw = Array.isArray(resp.data) ? resp.data as Dict[] : []
-              const models = raw.map((m) => ({
+              if (!Number.isSafeInteger(argv.page) || argv.page < 1 || !Number.isSafeInteger(modelLimit) || modelLimit < 0 || !Number.isSafeInteger(pageSize) || pageSize < 1) {
+                error("USAGE_ERROR", "Page and page size must be positive integers, and limit must be a nonnegative integer.", { format, exitCode: 2 })
+                return
+              }
+              const resp = await modelListPage(argv, argv.page, pageSize)
+              const models = resp.data.map((m) => ({
                 modelIdentifier: m.modelIdentifier,
                 modelName: m.modelName,
                 modelDesc: m.modelDesc,
               }))
               const total = typeof resp.count === "number" ? resp.count : undefined
               const aiMessage = models.length === 0
-                ? "No AIGW models returned. This usually means the virtual key VALUE is wrong (did you pass the alias by mistake?). Get the actual key value via: cz-cli ai-gateway key get <alias>"
+                ? "No models returned for this page. Check the selected LLM gateway or the profile's virtual-key access."
                 : total !== undefined && modelLimit !== 0 && total > models.length
                   ? `Showing ${models.length} of ${total} models. Use --limit to increase the cap, or --no-limit to remove the default cap.`
                   : undefined
               logOperation("gateway model list", { ok: true, timeMs: Date.now() - t0 })
-              success(models, { format, timeMs: Date.now() - t0, aiMessage })
+              success(models, { format, timeMs: Date.now() - t0, aiMessage: [resp.source, aiMessage].filter(Boolean).join(" ") || undefined })
             } catch (err) {
               logOperation("gateway model list", { ok: false, timeMs: Date.now() - t0 })
               reportError(err, format)

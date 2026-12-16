@@ -1,0 +1,62 @@
+{
+  "sync_type": "whole_db",
+  "source_datasource_name": "pg17",
+  "source_ds_type": "postgresql",
+  "sink_datasource_name": "LAKEHOUSE_wanxin_test_08",
+  "sink_schema": "public",
+  "source_dbs": [
+    "public"
+  ],
+  "naming": {
+    "schema_mode": "custom",
+    "schema_template": "{SOURCE_DATABASE}_{SOURCE_SCHEMA}",
+    "table_mode": "mirror"
+  },
+  "partitionTemplate": [
+    {
+      "partitionName": "orders_event_day",
+      "partitionPkPosition": "after",
+      "scopes": {
+        "type": "source",
+        "tables": [
+          "34636.public.orders"
+        ]
+      },
+      "partitionRules": [
+        {
+          "mode": "derived",
+          "sourceCol": "event_time",
+          "dataType": "dateTime",
+          "partitionCol": "dt",
+          "transfer": {
+            "format": "yyyy-MM-dd",
+            "timeUnit": "day"
+          },
+          "defaultValue": "event_ts"
+        }
+      ]
+    }
+  ],
+  "setting": {
+    "groupingStrategy": {
+      "strategy": "SIZE",
+      "batchSize": 10,
+      "connections": 4
+    },
+    "colBlackList": [
+      {
+        "type": "all",
+        "columns": [
+          "payload"
+        ]
+      }
+    ]
+  },
+  "dirtyDataEnabled": false,
+  "source_event_types": [
+    "c",
+    "u",
+    "d"
+  ],
+  "vc": "SYNC_VC"
+}

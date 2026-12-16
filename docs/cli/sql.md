@@ -8,6 +8,16 @@ SQL 维护同时检查 CLI 命令与 SDK 执行链，关注提交、轮询、取
 - [SDK 提交](../../packages/clickzetta-sdk/src/sql/submit.ts)、[轮询](../../packages/clickzetta-sdk/src/sql/poll.ts)、[取消](../../packages/clickzetta-sdk/src/sql/cancel.ts)。
 - [CLI 回归验证](../../packages/cz-cli/test/sql-cancellation.test.ts)、[SDK 取消验证](../../packages/clickzetta-sdk/test/cancel.test.ts)。
 
+## SQL input
+
+The input order for `cz-cli sql` is the positional statement, operands after `--`, `-e`/`--execute`, `-f`/`--file`, then stdin. A positional statement combined with operands after `--` is an error. The CLI reads stdin when `--stdin` is supplied or stdin is non-interactive, provided no higher-priority source supplies SQL.
+
+The CLI reads stdin to EOF as UTF-8, preserving SQL text across read boundaries, including multibyte characters. Piped SQL goes through the same validation and submission as positional and file input. See [SQL stdin tests](../../packages/cz-cli/test/sql-stdin.test.ts).
+
+## Polled result downloads
+
+When a poll returns a presigned result URL, the download inherits the caller’s cancellation signal and the remaining polling timeout, even if the job still reports `RUNNING`. A read-only waiter stops downloading without cancelling the remote job. See [poll timeout tests](../../packages/clickzetta-sdk/test/poll-timeout.test.ts).
+
 ## Result masking
 
 `cz-cli sql` masks string values in sensitive result columns by default. Pass `--no-mask` to display those values for a single invocation, including each result emitted by `--batch`. The option applies across output formats and to values selected by `--field`. Field truncation is controlled separately by `--no-truncate`. A later `cz-cli job result` still masks sensitive result values.

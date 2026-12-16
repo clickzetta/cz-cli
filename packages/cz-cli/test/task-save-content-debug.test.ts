@@ -143,7 +143,7 @@ test.each([false, true])("task execute reports both outcomes and preserves param
   }
 })
 
-test("task execute saves into the draft refreshed after polling", async () => {
+test.each([undefined, 4])("task execute waits for success after an end timestamp with status %s and saves into the refreshed draft", async (instanceStatus) => {
   const latestScript = "# café\r\n" + String.raw`print("C:\draft\script.py")` + "\r\n"
   const latestParams = [
     { ...parameters[0], id: "2001", ref: 8, extraMetadata: "updated-ref-metadata" },
@@ -159,7 +159,7 @@ test("task execute saves into the draft refreshed after polling", async () => {
       responses.get(detailPath)!(),
       ok({ taskDetail: { fileContent: latestScript, paramValueList: latestParams } }),
     ],
-    [runDetailPath]: [ok({ instanceStatus: 0 }), ok({ instanceStatus: 1 })],
+    [runDetailPath]: [ok({ instanceStatus, executeEndTime: "2026-11-27T00:00:00Z" }), ok({ instanceStatus: 1 })],
   })
   expect(result.code, result.stdout + result.stderr).toBe(0)
   expect(JSON.parse(result.stdout).data).toEqual({ task_id: 123, run_id: 456, submission_status: "submitted", execution_status: "SUCCESS", params_saved: true })
@@ -233,7 +233,7 @@ test("task execute without persistence stops at the first UPSTREAM_FAILED poll",
   expect(saves).toHaveLength(0)
   expect(result.code).toBe(1)
   expect(JSON.parse(result.stdout)).toEqual({
-    error: { code: "EXECUTE_FAILED", message: "Ad hoc run 456 failed. Check the run in Studio for details." },
+    error: { code: "EXECUTE_FAILED", message: "Ad hoc run 456 failed. Check the run in Studio for details. Do not resubmit this run." },
     data: { task_id: 123, run_id: 456, submission_status: "submitted", execution_status: "UPSTREAM_FAILED" },
   })
 })
@@ -241,19 +241,19 @@ test("task execute without persistence stops at the first UPSTREAM_FAILED poll",
 test.each([
   ["omitted status", undefined, "UNKNOWN"],
   ["unrecognized code", 99, "99"],
-] as const)("task execute denies writeback when the run ends with %s", async (_label, instanceStatus, status) => {
+] as const)("task execute times out without a draft save when polls return an end timestamp with %s", async (_label, instanceStatus, status) => {
   const result = await runTask([
     "execute", "123", "--content", "SELECT 1", "--vc", "test-vc", "--param", "example=override",
-    "--save-params", "--poll-interval", "1", "--max-wait-seconds", "1",
+    "--save-params", "--poll-interval", "0.01", "--max-wait-seconds", "0.1",
   ], true, false, { [runDetailPath]: ok({ instanceStatus, executeEndTime: "2026-11-27T00:00:00Z" }) })
+  expect(result.adhoc).toHaveLength(1)
   expect(saves).toHaveLength(0)
-  expect(result.code).not.toBe(0)
+  expect(result.code).toBe(1)
   expect(JSON.parse(result.stdout)).toMatchObject({
-    error: { code: "SAVE_PARAMS_FAILED" },
-    data: { task_id: 123, run_id: 456, execution_status: status, params_saved: false },
+    error: { code: "EXECUTE_TIMEOUT", message: expect.stringContaining("Do not resubmit") },
+    data: { task_id: 123, run_id: 456, submission_status: "submitted", execution_status: status, params_saved: false },
   })
-  expect(requests.filter((path) => [detailPath, executePath, runDetailPath, savePath].includes(path)))
-    .toEqual([detailPath, executePath, runDetailPath])
+  expect(requests.filter((path) => path === detailPath)).toHaveLength(1)
 })
 
 test.each([[3, "FAILED"], [8, "UPSTREAM_FAILED"]] as const)("task execute reports failed run status %s without a draft save", async (instanceStatus, status) => {

@@ -988,7 +988,7 @@ export function registerDatasourceCommand(cli: Argv<GlobalArgs>): void {
                   ? `Datasource type ${dsType} does not require CDC prerequisite checks.`
                   : result.checks.length === 0
                     ? `Datasource type ${dsType} does not require CDC prerequisite checks.`
-                    : `${ds.name} CDC prerequisites met. Proceed to: cz-cli task create-realtime-sync <name> --folder <folder> --source ${ds.name} --database <db> --target <lakehouse_ds>`)
+                    : `${ds.name} CDC prerequisites met. Proceed to: cz-cli task cdc mirror create <name> --folder <folder>, then task cdc mirror save <task> --source-datasource ${ds.name} --source-schema <schema> --table <table> --sink-datasource <lakehouse_ds> --vc <vc>`)
               : result.message
             // No rowsKey: `ready` is the verdict this command exists to deliver, and a
             // projected list drops its scalar siblings. One row carrying the verdict

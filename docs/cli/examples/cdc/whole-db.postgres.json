@@ -1,0 +1,21 @@
+{
+  "sync_type": "whole_db",
+  "source_datasource_name": "pg17",
+  "source_ds_type": "postgresql",
+  "sink_datasource_name": "LAKEHOUSE_wanxin_test_08",
+  "sink_schema": "public",
+  "source_dbs": [
+    "public"
+  ],
+  "naming": {
+    "schema_mode": "custom",
+    "schema_template": "{SOURCE_DATABASE}_{SOURCE_SCHEMA}",
+    "table_mode": "mirror"
+  },
+  "source_event_types": [
+    "c",
+    "u",
+    "d"
+  ],
+  "vc": "SYNC_VC"
+}
