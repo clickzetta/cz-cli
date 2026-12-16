@@ -14,7 +14,7 @@ function debugString(value: unknown): string {
   return text.length > 2000 ? `${text.slice(0, 2000)}...<truncated>` : text
 }
 
-export interface StudioRequestOptions {
+export interface StudioRequestOptions extends Pick<ClientOptions, "maxRetries"> {
   /** Keep the request body out of the debug log. Use it for bodies that carry credentials. */
   redactBody?: boolean
 }
@@ -30,6 +30,7 @@ export async function studioRequest<T>(
   // Draft and ad hoc endpoints can echo parameter values in failure responses.
   const sensitiveResponse = path === FILE_DETAIL || path === SAVE_FILE_CONFIGURATION || path === ADHOC_EXECUTE || path === RUN_DETAIL
   const opts: ClientOptions = {
+    maxRetries: options.maxRetries,
     baseUrl: config.baseUrl,
     tokens: config.tokens,
     omitResponseBodyInErrors: sensitiveResponse,

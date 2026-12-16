@@ -75,7 +75,6 @@ import {
   INTEGRATION_FILE_TYPES,
   SCRIPT_FILE_TYPES,
   TASK_EDIT_STATE_CLI_NAMES,
-  TASK_RUN_STATUS_NAMES,
   UI_ONLY_FILE_TYPES,
   UI_ONLY_SYNC_FILE_TYPES,
   addMethodName,
@@ -2888,9 +2887,10 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               describe: "Max seconds to wait for completion",
             })
             .option("poll-interval", { type: "number", default: 5, describe: "Polling interval seconds" })
-            .option("save-params", { type: "boolean", default: false, describe: "After execution, persist --param values back to task paramValueList so scheduled runs use the same values" }),
+            .option("save-params", { type: "boolean", default: false, describe: "After a successful run, persist --param values back to task paramValueList so scheduled runs use the same values" }),
         async (argv) => {
           const format = argv.format
+          let execution: { task_id: number; run_id?: string | number; submission_status: "unknown" | "submitted"; execution_status: string } | undefined
           try {
             const paramTypes = parseParamTypeFlags(argv["param-type"])
             if (paramTypes === null) {
@@ -2966,9 +2966,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                 if (p.paramKey && p.paramType === "manual") savedDefaults[p.paramKey] = p.paramValue
               }
             }
-            const params = Object.keys(cliParams).length > 0 || Object.keys(savedDefaults).length > 0
-              ? { ...savedDefaults, ...cliParams }
-              : undefined
+            const params = { ...savedDefaults, ...cliParams }
             // Parse adhocConfigs for JDBC datasource binding
             const adhocConfigsRaw = data?.adhocConfigs ?? taskDetail?.adhocConfigs
             const adhocConfigs = (() => {
@@ -3033,6 +3031,8 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               const resolvedId = await resolveVclusterId(sc, vcCode).catch(() => undefined)
               if (resolvedId) adhocVcId = resolvedId
             }
+            // Once submission starts, an API error cannot prove that no run was created.
+            execution = { task_id: fileId, submission_status: "unknown", execution_status: "UNKNOWN" }
             const resp = await executeAdhoc(sc, {
               updateBy: String(sc.userId),
               dataFileId: fileId,
@@ -3055,11 +3055,16 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             })
             const execData = resp.data as Record<string, unknown> | undefined
             const runInstanceId = execData?.scheduleInstanceId ?? execData?.instanceId
-            if (runInstanceId == null) {
-              logOperation("task execute failed", { ok: false})
-              error("EXECUTE_FAILED", "Studio did not return a run ID for the ad hoc execution.", { format })
+            if (runInstanceId == null || (typeof runInstanceId !== "number" && typeof runInstanceId !== "string") || !String(runInstanceId).trim()) {
+              logOperation("task execute failed", { ok: false })
+              error(
+                "EXECUTE_SUBMISSION_UNKNOWN",
+                `Submission returned no run ID. Do not resubmit; inspect TEMP runs for task ${fileId}.`,
+                { format, extra: { data: execution } },
+              )
               return
             }
+            execution = { ...execution, run_id: runInstanceId, submission_status: "submitted" }
             const maxWaitMs = (argv["max-wait-seconds"] as number) * 1000
             const pollMs = (argv["poll-interval"] as number) * 1000
             const deadline = Date.now() + maxWaitMs
@@ -3072,34 +3077,23 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
                   : detailData
               ) as Record<string, unknown> | undefined
               const statusCode = taskDetail?.instanceStatus ?? detailData?.instanceStatus
-              const endTime = taskDetail?.executeEndTime ?? detailData?.executeEndTime
               const failMsg = taskDetail?.failMsg ?? detailData?.failMsg
               const succeeded = statusCode === StudioTaskRunStatus.Success
               const failed = statusCode === StudioTaskRunStatus.Failed || statusCode === StudioTaskRunStatus.UpstreamFailed
-              const unrecognizedStatus = typeof statusCode !== "number" || !Object.hasOwn(TASK_RUN_STATUS_NAMES, statusCode)
-              const isTerminal = succeeded || failed || (endTime != null && (statusCode == null || (initialDraft && unrecognizedStatus)))
-              if (isTerminal) {
-                const result = {
-                  task_id: fileId,
-                  run_id: runInstanceId,
-                  execution_status: taskRunStatusName(initialDraft && typeof statusCode !== "number" ? undefined : statusCode),
-                }
+              execution.execution_status = taskRunStatusName(
+                initialDraft && typeof statusCode !== "number" ? undefined : statusCode,
+              )
+              // Studio can return an end timestamp before it reports a terminal status.
+              if (succeeded || failed) {
+                const result = { ...execution, run_id: runInstanceId }
                 if (failed || failMsg) {
-                  error("EXECUTE_FAILED", `Ad hoc run ${runInstanceId} failed. Check the run in Studio for details.`, {
+                  error("EXECUTE_FAILED", `Ad hoc run ${runInstanceId} failed. Check the run in Studio for details. Do not resubmit this run.`, {
                     format,
-                    ...(initialDraft && { extra: { data: { ...result, params_saved: false } } }),
+                    extra: { data: initialDraft ? { ...result, params_saved: false } : result },
                   })
                   return
                 }
                 if (initialDraft) {
-                  if (!succeeded) {
-                    logOperation("task execute save-params", { ok: false })
-                    error("SAVE_PARAMS_FAILED", `Studio did not confirm success for ad hoc run ${runInstanceId}. Draft parameters were not saved.`, {
-                      format,
-                      extra: { data: { ...result, params_saved: false } },
-                    })
-                    return
-                  }
                   try {
                     const draft = draftParameters((await getTaskDetail(sc, fileId)).data)
                     if (initialDraft.params.length > 0 &&
@@ -3143,10 +3137,21 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             }
             error(
               "EXECUTE_TIMEOUT",
-              `Task execution ${runInstanceId} did not complete within ${argv["max-wait-seconds"]}s`,
-              { format },
+              `Task execution ${runInstanceId} did not complete within ${argv["max-wait-seconds"]}s. Do not resubmit; inspect the existing run.`,
+              { format, extra: { data: initialDraft ? { ...execution, params_saved: false } : execution } },
             )
           } catch (err) {
+            if (execution && !isHandledCliError(err)) {
+              const submitted = execution.submission_status === "submitted"
+              error(
+                submitted ? "EXECUTE_STATUS_UNKNOWN" : "EXECUTE_SUBMISSION_UNKNOWN",
+                submitted
+                  ? `Unable to read task ${execution.task_id} run ${execution.run_id}. Do not resubmit; inspect the existing run.`
+                  : `Submission outcome for task ${execution.task_id} is unknown. Do not resubmit; inspect TEMP runs for this task.`,
+                { format, extra: { data: { ...execution, execution_status: "UNKNOWN" } } },
+              )
+              return
+            }
             reportTaskError(err, format)
           }
         },
