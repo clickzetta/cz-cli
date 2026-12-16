@@ -29,6 +29,13 @@ let check: (MergeRuleCheckResult & { finish: boolean }) | null
 let vcResponse: { code: number; data?: { id: string; name: string; type: string }[]; message?: string }
 let savedConfig: Record<string, unknown>
 let savedParams: Record<string, unknown>
+let savedContent: string | null
+let savedDescription: string
+let savedVersions: { id: number; fileContent: string | null; cdcTaskRollbackAble?: boolean }[]
+let savedSources: MergeRuleCheckResult["previewObjectVos"]
+let persistSnapshot: boolean
+let readbackContent: string | undefined
+let nestedDetail: boolean
 
 const { execute } = await import("../src/execute.ts")
 
@@ -64,6 +71,13 @@ beforeEach(() => {
     fileOutputTableDTOS: [{ tableName: "ods.merged" }],
   }
   savedParams = {}
+  savedContent = null
+  savedDescription = ""
+  savedVersions = []
+  savedSources = []
+  persistSnapshot = true
+  readbackContent = undefined
+  nestedDetail = false
   writeFileSync(
     join(process.env.CLICKZETTA_TEST_HOME!, ".clickzetta", "profiles.toml"),
     "[profiles.test]\npat = 'pat'\nworkspace = 'quick_start'\ninstance = 'tmwmzxzs'\n",
@@ -81,13 +95,24 @@ beforeEach(() => {
       ] },
     }
   })
-  onStudio("/ide-admin/v1/dataFile/getDetail", () => ({
-    code: 0,
-    data: { taskDetail: { id: TASK_ID, projectId: 1417759, dataFileName: "merge_sync", fileType: 281, ...savedParams } },
-  }))
+  onStudio("/ide-admin/v1/dataFile/getDetail", () => {
+    const detail = {
+      id: TASK_ID,
+      projectId: 1417759,
+      dataFileName: "merge_sync",
+      fileType: 281,
+      fileContent: savedContent,
+      fileDescription: savedDescription,
+      currentVersion: 1,
+      draftRevision: `draft-${savedVersions.length}`,
+      ...savedParams,
+    }
+    return { code: 0, data: nestedDetail ? { taskDetail: detail } : detail }
+  })
   onStudio("/ide-admin/v1/ai/mcp/listFiles", () => ({ code: 0, data: { list: [] } }))
-  onStudio("/ide-admin/v1/dataFile/addAndReturnId", () => {
+  onStudio("/ide-admin/v1/dataFile/addAndReturnId", (body) => {
     operations.push("create")
+    savedDescription = String(body?.fileDescription ?? "")
     return { code: 0, data: TASK_ID }
   })
   onFetch({
@@ -120,7 +145,20 @@ beforeEach(() => {
   })
   onStudio("/ide-admin/v1/dataFileConfiguration/getFileConfigurationDetail", () => {
     reads.push("schedule")
-    return { code: 0, data: savedConfig }
+    return { code: 0, data: { fileDescription: savedDescription, ...savedConfig } }
+  })
+  onStudio("/ide-admin/v1/fileDateVersion/listDetails", () => {
+    reads.push("versions")
+    return { code: 0, data: savedVersions.slice(0, 2) }
+  })
+  onFetch({
+    match: (url) => url.endsWith("/ide-admin/v1/timelyTask/pipeline/preview"),
+    respond: (_url, _method, body, headers) => {
+      reads.push("saved mapping")
+      expect(headers.czclientsessionuid).toBeTruthy()
+      expect(body).toMatchObject({ pipelineId: TASK_ID, viewPoint: 2, virtualSchema: "public", virtualTable: "merged" })
+      return { code: 0, data: savedSources }
+    },
   })
   onFetch({
     match: (url) => url.includes("/ide-admin/v1/dataFileConfiguration/saveDataFileConfiguration"),
@@ -129,10 +167,23 @@ beforeEach(() => {
       if (Number(b.onlySaveContent) === 1) {
         operations.push("save content")
         contentSaves.push({ body: b, session: headers.czclientsessionuid })
+        const content = String(b.dataFileContent)
+        // Studio can acknowledge unchanged content without creating a version or persisting its snapshot.
+        if (content === savedContent) return { code: 0, data: true }
+        savedContent = content
+        savedVersions.unshift({
+          id: savedVersions.length + 1,
+          fileContent: readbackContent ?? savedContent,
+          cdcTaskRollbackAble: persistSnapshot,
+        })
+        if (persistSnapshot) savedSources = check?.previewObjectVos
       } else {
         operations.push("save schedule")
         saveConfigCalls.push(b)
         if (!b.activeStartTime || !b.activeEndTime) return { code: 400, message: "Missing schedule dates" }
+        savedDescription = String(b.fileDescription ?? "")
+        savedConfig = { ...savedConfig, ...b, fileDescription: savedDescription }
+        savedVersions.unshift({ id: savedVersions.length + 1, fileContent: savedContent })
       }
       return { code: 0, data: true }
     },
@@ -140,15 +191,19 @@ beforeEach(() => {
 })
 
 describe("task create-merge-sync", () => {
-  test("keeps the existing schedule when updating the VC and saves the snapshot last", async () => {
+  test("keeps the existing schedule and description when updating the definition and VC", async () => {
+    savedContent = '{"pipelineType":2}'
+    savedDescription = "Edited in Studio"
     const result = await execute(`${command} --task-id ${TASK_ID} --vc NEW_VC`)
-    if (result.exitCode !== 0) console.log(result.output)
     expect(result.exitCode).toBe(0)
     expect(saveConfigCalls).toHaveLength(1)
     const saved = saveConfigCalls[0]
     expect(saved.etlVcCode).toBe("NEW_VC")
     expect(saved.etlVcId).toBe("vc-new-id")
     expect(saved.dataFileId).toBe(TASK_ID)
+    expect(saved).toMatchObject({ baseVersion: 1, expectedDraftRevision: "draft-0" })
+    expect(saved.fileDescription).toBe("Edited in Studio")
+    expect(savedDescription).toBe("Edited in Studio")
     expect(saved.cronExpress).toBe("0 30 02 * * ? *")
     expect(saved.activeStartTime).toBe("2026-01-15T09:30:00.000Z")
     expect(saved.activeEndTime).toBe("2030-12-31T00:00:00.000Z")
@@ -162,14 +217,17 @@ describe("task create-merge-sync", () => {
     expect(Number(saved.triggerType)).toBe(2)
     expect(saved.dataFileOutputListReqs).toEqual([{ tableName: "ods.merged" }])
     expect(operations).toEqual(["check rule", "save schedule", "start edit", "cache rule", "save content"])
+    expect(contentSaves[0]?.body).toMatchObject({ baseVersion: 1, expectedDraftRevision: "draft-1" })
+    expect(savedVersions[0]?.cdcTaskRollbackAble).toBe(true)
   })
 
-  test("uses the cluster name and ID together when creating a task", async () => {
-    const result = await execute(`${command} --vc vc-new-id`)
+  test("uses the cluster name and ID together and preserves the creation description", async () => {
+    const result = await execute(`${command} --vc vc-new-id --description 'Orders merge'`)
 
     expect(result.exitCode).toBe(0)
     expect(saveConfigCalls).toHaveLength(1)
-    expect(saveConfigCalls[0]).toMatchObject({ etlVcCode: "NEW_VC", etlVcId: "vc-new-id" })
+    expect(saveConfigCalls[0]).toMatchObject({ etlVcCode: "NEW_VC", etlVcId: "vc-new-id", fileDescription: "Orders merge" })
+    expect(savedDescription).toBe("Orders merge")
     expect(operations).toEqual(["create", "check rule", "save schedule", "start edit", "cache rule", "save content"])
   })
 
@@ -250,7 +308,92 @@ describe("task create-merge-sync", () => {
     expect(operations).toEqual(["check rule", "save schedule", "start edit", "cache rule", "save content"])
   })
 
+  test("rejects a schedule-only cluster change before writing a new version", async () => {
+    const original = await execute(`${command} --task-id ${TASK_ID} --format json`)
+    expect(original.exitCode).toBe(0)
+    operations.length = 0
+
+    const result = await execute(`${command} --task-id ${TASK_ID} --vc NEW_VC --format json`)
+
+    expect(result.exitCode).toBe(2)
+    expect(JSON.parse(result.output)).toMatchObject({ error: { code: "CDC_SCHEDULE_ONLY_UPDATE" }, task_id: TASK_ID })
+    expect(result.output).toContain(`--task-id ${TASK_ID}`)
+    expect(operations).toEqual(["check rule"])
+    expect(savedVersions).toHaveLength(1)
+    expect(savedVersions[0]?.cdcTaskRollbackAble).toBe(true)
+  })
+
+  test("verifies an unchanged V4 retry without saving a duplicate snapshot", async () => {
+    const args = `${command} --task-id ${TASK_ID} --merge-into --merge-vc NEW_VC --merge-interval 8 --format json`
+    const original = await execute(args)
+    expect(original.exitCode).toBe(0)
+    expect(JSON.parse(String(savedContent)).sinkConnection).toMatchObject({
+      syncMode: 2,
+      mergeVcId: "vc-new-id",
+      mergeIntervalMinutes: 8,
+    })
+    savedContent = JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(String(savedContent))).reverse()))
+    savedVersions[0].fileContent = savedContent
+    operations.length = 0
+    reads.length = 0
+
+    const retry = await execute(args)
+
+    expect(retry.exitCode).toBe(0)
+    expect(operations).toEqual(["check rule"])
+    expect(reads).toContain("versions")
+    expect(reads).toContain("saved mapping")
+    expect(savedVersions).toHaveLength(1)
+  })
+
+  test("fails an unchanged retry when the older version alone has a snapshot", async () => {
+    const original = await execute(`${command} --task-id ${TASK_ID} --format json`)
+    expect(original.exitCode).toBe(0)
+    savedVersions.unshift({ id: 2, fileContent: savedContent, cdcTaskRollbackAble: false })
+    operations.length = 0
+
+    const retry = await execute(`${command} --task-id ${TASK_ID} --format json`)
+
+    expect(retry.exitCode).toBe(1)
+    expect(JSON.parse(retry.output)).toMatchObject({ error: { code: "CDC_MAPPING_SNAPSHOT_MISSING" }, task_id: TASK_ID })
+    expect(operations).toEqual(["check rule"])
+  })
+
+  test("fails an unchanged retry when the saved mapping disagrees with the preview", async () => {
+    const args = `${command} --task-id ${TASK_ID} --format json`
+    const original = await execute(args)
+    expect(original.exitCode).toBe(0)
+    savedSources = [extraTable]
+    operations.length = 0
+
+    const retry = await execute(args)
+
+    expect(retry.exitCode).toBe(1)
+    expect(JSON.parse(retry.output)).toMatchObject({ error: { code: "CDC_MAPPING_CHANGED" }, task_id: TASK_ID })
+    expect(operations).toEqual(["check rule"])
+  })
+
+  test("fails a changed definition when Studio acknowledges the save without a snapshot", async () => {
+    persistSnapshot = false
+    const result = await execute(`${command} --vc NEW_VC --format json`)
+
+    expect(result.exitCode).toBe(1)
+    expect(JSON.parse(result.output)).toMatchObject({ error: { code: "CDC_MAPPING_SNAPSHOT_MISSING" }, task_id: TASK_ID })
+    expect(result.output).toContain(`--task-id ${TASK_ID}`)
+    expect(operations).toEqual(["create", "check rule", "save schedule", "start edit", "cache rule", "save content"])
+  })
+
+  test("fails readback when the latest version has a snapshot for a different definition", async () => {
+    readbackContent = '{"pipelineType":2}'
+    const result = await execute(`${command} --task-id ${TASK_ID} --format json`)
+
+    expect(result.exitCode).toBe(1)
+    expect(JSON.parse(result.output)).toMatchObject({ error: { code: "CDC_SAVE_READBACK_MISMATCH" }, task_id: TASK_ID })
+    expect(operations).toEqual(["check rule", "start edit", "cache rule", "save content"])
+  })
+
   test("keeps all three parameter lists and uses the same edit session for content and snapshot", async () => {
+    nestedDetail = true
     savedParams = {
       paramValueList: [{ paramKey: "task_param", paramValue: "value", ref: 0 }],
       inputParamValueList: [{ paramKey: "input_param", dependencyId: "901", paramValue: "upstream_param" }],

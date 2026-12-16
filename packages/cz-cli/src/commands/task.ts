@@ -14,7 +14,9 @@ import {
   saveFlowNodeContent, getFlowNodeDetail, saveFlowNodeConfig,
   getInstanceStats, getTaskRunStats,
   getAllDownstream, previewScheduleInstanceTimes,
+  cdcSavedVersions,
   checkMergeRule,
+  getSavedCdcMergeObjects,
   startMergeRuleEdit,
   cacheMergeRule,
   saveMergeTaskContent,
@@ -1090,6 +1092,7 @@ async function existingMergeTaskConfig(sc: StudioConfig, fileId: number) {
     return saved && /^\d{4}-\d{2}-\d{2}$/.test(saved) ? formatIsoStartOfDay(saved) : saved || undefined
   }
   return {
+    fileDescription: str(old.fileDescription),
     cronExpress: str(old.cronExpress),
     activeStartTime: date(old.activeStartTime),
     activeEndTime: date(old.activeEndTime),
@@ -1115,6 +1118,15 @@ async function existingMergeTaskConfig(sc: StudioConfig, fileId: number) {
     scheduleRateType: num(old.scheduleRateType),
     triggerType: num(old.triggerType),
     ...existingStudioScheduleFields(old),
+  }
+}
+
+function mergeTaskContentMatches(saved: unknown, requested: unknown) {
+  if (typeof saved !== "string") return isDeepStrictEqual(saved, requested)
+  try {
+    return isDeepStrictEqual(JSON.parse(saved), requested)
+  } catch {
+    return false
   }
 }
 
@@ -1829,23 +1841,27 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
           let fileId: number | undefined
           try {
             const sc = await ctx(argv)
+            let existingDraft: ReturnType<typeof draftParameters> | undefined
             if (existingTask) {
-              const id = await resolveTaskId(sc, String(argv["task-id"]), format ?? "json")
-              const detail = await getTaskDetail(sc, id)
+              fileId = await resolveTaskId(sc, String(argv["task-id"]), format ?? "json")
+              const detail = await getTaskDetail(sc, fileId)
               const outer = isRecord(detail.data) ? detail.data : {}
               const task = isRecord(outer.taskDetail) ? outer.taskDetail : outer
               const fileType = Number(task.fileType ?? outer.fileType ?? 0)
               if (fileType !== StudioFileType.MultipleRISync || task.nodeId) {
-                error("NOT_A_CDC_PIPELINE", `Task ${id} must be a standalone MULTI_REALTIME task (fileType 281).`, { format })
+                error("NOT_A_CDC_PIPELINE", `Task ${fileId} must be a standalone MULTI_REALTIME task (fileType 281).`, {
+                  format,
+                  extra: { task_id: fileId },
+                })
                 return
               }
-              fileId = id
+              existingDraft = draftParameters(detail.data)
             }
 
             const schedule = fileId == null ? undefined : await existingMergeTaskConfig(sc, fileId)
             const executionVc = vcName || schedule?.etlVcCode?.trim() || String(schedule?.etlVcId ?? "").trim()
             if (!executionVc) {
-              error("INVALID_ARGUMENTS", `Task ${fileId} has no saved execution cluster. Supply --vc with an INTEGRATION virtual cluster and rerun with --task-id ${fileId}.`, { format, exitCode: 2 })
+              error("INVALID_ARGUMENTS", `Task ${fileId} has no saved execution cluster. Supply --vc with an INTEGRATION virtual cluster and rerun with --task-id ${fileId}.`, { format, exitCode: 2, extra: { task_id: fileId } })
               return
             }
             const vc = (await listVclusters(sc)).find((cluster) => cluster.name === executionVc || String(cluster.id) === executionVc)
@@ -1959,35 +1975,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               return
             }
 
-            if (!schedule?.activeStartTime || !schedule.activeEndTime ||
-              schedule.etlVcCode !== vc.name || String(schedule.etlVcId) !== String(vc.id)) {
-              // The content save attaches the mapping snapshot to the latest draft version.
-              await saveTaskConfig(sc, {
-                ...schedule,
-                dataFileId: pipelineId,
-                projectId: sc.projectId,
-                updateBy: String(sc.userId),
-                instanceName: sc.instanceName,
-                activeStartTime: schedule?.activeStartTime ?? formatIsoStartOfDay(undefined),
-                activeEndTime: schedule?.activeEndTime ?? "2099-01-01T00:00:00.000Z",
-                etlVcCode: vc.name,
-                etlVcId: vc.id,
-              })
-            }
-
-            // Studio replaces all three parameter lists on a content save.
-            const draft = draftParameters((await getTaskDetail(sc, pipelineId)).data)
-            const sessionUid = crypto.randomUUID()
-            await startMergeRuleEdit(sc, pipelineId, sessionUid)
-            await cacheMergeRule(sc, sessionUid, {
-              pipelineId,
-              virtualSchema: targetSchema,
-              virtualTable: targetTable,
-              tableListStr: check.tableListStr,
-              tableSchemaStr: check.tableSchemaStr,
-            })
             const matchedCount = matched.size
-
             const content = {
               templateKey: 1,
               userParams: {},
@@ -2022,16 +2010,109 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               }],
               pipelineRule: [{ virtualSchema: targetSchema, virtualTable: targetTable, rule: rules, tc: matchedCount }],
             }
-            await saveMergeTaskContent(sc, sessionUid, {
-              dataFileId: pipelineId,
-              dataFileContent: content,
-              projectId: sc.projectId,
-              updateBy: String(sc.userId),
-              instanceName: sc.instanceName,
-              paramValueList: draft.params,
-              inputParamValueList: getObjectList(draft.taskDetail.inputParamValueList ?? draft.detail.inputParamValueList),
-              outputParamValueList: getObjectList(draft.taskDetail.outputParamValueList ?? draft.detail.outputParamValueList),
-            })
+
+            const scheduleChanged = !schedule?.activeStartTime || !schedule.activeEndTime ||
+              schedule.etlVcCode !== vc.name || schedule.etlVcId !== String(vc.id)
+            const contentUnchanged = mergeTaskContentMatches(
+              existingDraft?.taskDetail.fileContent ?? existingDraft?.detail.fileContent,
+              content,
+            )
+            const draftGuard = (task: Record<string, unknown> | undefined) =>
+              typeof task?.draftRevision === "string" && task.draftRevision && typeof task.currentVersion === "number"
+                ? { baseVersion: task.currentVersion, expectedDraftRevision: task.draftRevision }
+                : {}
+            // A schedule save creates a version without a snapshot. Unchanged content cannot attach one.
+            if (scheduleChanged && contentUnchanged) {
+              error("CDC_SCHEDULE_ONLY_UPDATE", `Task ${pipelineId} has the requested merge definition. Studio cannot attach its snapshot after a schedule-only update. Keep the saved schedule, or rerun with --task-id ${pipelineId} and an intended merge definition change.`, {
+                format,
+                exitCode: 2,
+                extra: { task_id: pipelineId },
+              })
+              return
+            }
+
+            if (scheduleChanged) {
+              const savedDescription = existingDraft?.taskDetail.fileDescription ?? existingDraft?.detail.fileDescription
+              await saveTaskConfig(sc, {
+                ...schedule,
+                dataFileId: pipelineId,
+                projectId: sc.projectId,
+                updateBy: String(sc.userId),
+                instanceName: sc.instanceName,
+                fileDescription: existingTask
+                  ? schedule?.fileDescription ?? (typeof savedDescription === "string" ? savedDescription : undefined)
+                  : argv.description,
+                activeStartTime: schedule?.activeStartTime ?? formatIsoStartOfDay(undefined),
+                activeEndTime: schedule?.activeEndTime ?? "2099-01-01T00:00:00.000Z",
+                etlVcCode: vc.name,
+                etlVcId: vc.id,
+                ...draftGuard(existingDraft?.taskDetail),
+              })
+            }
+
+            if (!contentUnchanged) {
+              // Refresh after a schedule save. Studio replaces all three parameter lists on a content save.
+              const draft = scheduleChanged || !existingDraft
+                ? draftParameters((await getTaskDetail(sc, pipelineId)).data)
+                : existingDraft
+              const sessionUid = crypto.randomUUID()
+              await startMergeRuleEdit(sc, pipelineId, sessionUid)
+              await cacheMergeRule(sc, sessionUid, {
+                pipelineId,
+                virtualSchema: targetSchema,
+                virtualTable: targetTable,
+                tableListStr: check.tableListStr,
+                tableSchemaStr: check.tableSchemaStr,
+              })
+              await saveMergeTaskContent(sc, sessionUid, {
+                dataFileId: pipelineId,
+                dataFileContent: content,
+                projectId: sc.projectId,
+                updateBy: String(sc.userId),
+                instanceName: sc.instanceName,
+                paramValueList: draft.params,
+                inputParamValueList: getObjectList(draft.taskDetail.inputParamValueList ?? draft.detail.inputParamValueList),
+                outputParamValueList: getObjectList(draft.taskDetail.outputParamValueList ?? draft.detail.outputParamValueList),
+                ...draftGuard(draft.taskDetail),
+              })
+            }
+
+            const [versions, savedSchedule] = await Promise.all([
+              cdcSavedVersions(sc, pipelineId),
+              scheduleChanged ? existingMergeTaskConfig(sc, pipelineId) : schedule,
+            ])
+            const latest = Array.isArray(versions.data) ? versions.data[0] : undefined
+            if (latest?.cdcTaskRollbackAble !== true) {
+              error("CDC_MAPPING_SNAPSHOT_MISSING", `The latest saved version of task ${pipelineId} has no mapping snapshot. Do not deploy it. Rerun with --task-id ${pipelineId} and an intended merge definition change to rebuild the snapshot.`, {
+                format,
+                extra: { task_id: pipelineId },
+              })
+              return
+            }
+            if (!mergeTaskContentMatches(latest.fileContent, content) ||
+              savedSchedule?.etlVcCode !== vc.name || savedSchedule.etlVcId !== String(vc.id)) {
+              error("CDC_SAVE_READBACK_MISMATCH", `The latest saved definition or execution cluster for task ${pipelineId} does not match the request. Check the draft in Studio before deploying. To retry, use --task-id ${pipelineId}.`, {
+                format,
+                extra: { task_id: pipelineId },
+              })
+              return
+            }
+            if (contentUnchanged) {
+              const saved = await getSavedCdcMergeObjects({
+                ...sc,
+                customHeaders: { ...sc.customHeaders, czClientSessionUid: crypto.randomUUID() },
+              }, pipelineId, targetSchema, targetTable)
+              const savedSources = Array.isArray(saved.data)
+                ? new Set(saved.data.map((source) => sourceKey(source?.sourceDatasourceId, source?.namespace, source?.dataObject)))
+                : undefined
+              if (!savedSources || savedSources.size !== matchedCount || [...matched].some((key) => !savedSources.has(key))) {
+                error("CDC_MAPPING_CHANGED", `The saved mapping for task ${pipelineId} does not match the current preview. Rerun with --task-id ${pipelineId} and an updated merge definition before deploying.`, {
+                  format,
+                  extra: { task_id: pipelineId },
+                })
+                return
+              }
+            }
 
             logOperation("task create-merge-sync", { ok: true })
             success({
@@ -2045,7 +2126,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               studio_url: studioUrl(sc, pipelineId),
             }, {
               format,
-              aiMessage: `Multi-table merge task created (id=${pipelineId}). Next: deploy with 'cz-cli task deploy ${pipelineId} -y', then start with 'cz-cli task start ${pipelineId}'.`,
+              aiMessage: `Multi-table merge draft verified (id=${pipelineId}). Next: deploy with 'cz-cli task deploy ${pipelineId} -y', then start with 'cz-cli task start ${pipelineId}'.`,
             })
           } catch (err) {
             if (fileId != null && !isHandledCliError(err)) {
