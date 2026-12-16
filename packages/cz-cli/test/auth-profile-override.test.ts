@@ -97,4 +97,62 @@ describe("auth profile override reporting", () => {
     expect(payload.data.active_session).toBe("second")
     expect(payload.data.sessions.find((session) => session.session === "second")?.active).toBe(true)
   })
+
+  test("auth status and list keep renewable sessions non-expired when access_token TTL has elapsed", () => {
+    const home = mkdtempSync(join(tmpdir(), "cz-auth-renewable-"))
+    mkdirSync(join(home, ".clickzetta"), { recursive: true })
+    writeFileSync(
+      join(home, ".clickzetta", "profiles.toml"),
+      [
+        'default_profile = "renewable_0"',
+        "",
+        "[oauth.renewable]",
+        'access_token = "at_expired"',
+        'refresh_token = "rt_live"',
+        "expire_time_ms = 3600000",
+        "obtained_at = 1000000000000",
+        "",
+        "[oauth.non_renewable]",
+        'access_token = "at_expired"',
+        "expire_time_ms = 3600000",
+        "obtained_at = 1000000000000",
+        "",
+        "[profiles.renewable_0]",
+        'oauth = "renewable"',
+        "",
+        "[profiles.non_renewable_0]",
+        'oauth = "non_renewable"',
+        "",
+      ].join("\n"),
+    )
+
+    const statusRes = run(["auth", "status", "--format", "json"], home)
+    expect(statusRes.status).toBe(0)
+    const statusData = (JSON.parse(statusRes.stdout) as { data: Record<string, unknown> }).data
+    expect(statusData.logged_in).toBe(true)
+    expect(statusData.access_token_expired).toBe(true)
+    expect(statusData.renewable).toBe(true)
+    expect(statusData.expired).toBe(false)
+
+    const listRes = run(["auth", "list", "--format", "json"], home)
+    expect(listRes.status).toBe(0)
+    const sessions = (
+      JSON.parse(listRes.stdout) as { data: { sessions: Array<{ session: string; expired: boolean | null }> } }
+    ).data.sessions
+    expect(sessions.find((s) => s.session === "renewable")?.expired).toBe(false)
+    expect(sessions.find((s) => s.session === "non_renewable")?.expired).toBe(true)
+  })
+
+  test("auth status reports logged_in false after auth logout --keep-profiles removes the token section", () => {
+    const home = homeWithProfiles()
+    expect(run(["auth", "logout", "first", "--keep-profiles", "--format", "json"], home).status).toBe(0)
+    const statusRes = run(["auth", "status", "--format", "json"], home)
+    expect(statusRes.status).toBe(0)
+    const statusData = (JSON.parse(statusRes.stdout) as { data: Record<string, unknown> }).data
+    expect(statusData.logged_in).toBe(false)
+    expect(statusData.active_profile).toBe("first_0")
+    expect(statusData.session).toBe("first")
+    expect(statusData.renewable).toBe(false)
+    expect(statusData.expired).toBeNull()
+  })
 })

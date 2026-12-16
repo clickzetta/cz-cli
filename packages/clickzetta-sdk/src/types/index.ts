@@ -50,6 +50,13 @@ export interface TokenStore {
   load(): AuthToken | undefined
   save(token: AuthToken): void
   clear(): void
+  /**
+   * Optional cross-process mutex around OAuth refresh and persistence. When
+   * provided, token acquisition serializes refreshes across processes sharing
+   * this store and reloads the persisted token inside the lock before calling
+   * `/oauth2/token`, avoiding duplicate single-use refresh-token submissions.
+   */
+  withLock?<T>(fn: () => Promise<T>): Promise<T>
 }
 
 export const DEFAULT_CONNECTION: ConnectionConfig = {

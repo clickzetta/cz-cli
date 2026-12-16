@@ -74,8 +74,17 @@ function installSdkMock() {
           (probeFailure === "table" && /SHOW TABLES/i.test(sql))) {
         throw new Error("Existence probe unavailable")
       }
-      // SHOW TABLES → controls whether the sink table "exists"; other execs (schema, create) are no-ops.
+      if (sql === "SHOW SCHEMAS LIKE 'etl0'") return { data: { rows: [["etl0"]] } }
+      if (sql === "SHOW TABLES IN `etl0` LIKE 'events'") {
+        return { data: { rows: sinkTableExists ? [["etl0", "events", false]] : [] } }
+      }
       if (/SHOW TABLES/i.test(sql)) return { data: { rows: sinkTableExists ? [["t1"]] : [] } }
+      if (sql.startsWith("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES")) {
+        return { data: { rows: [[sinkTableExists ? "1" : "0"]] } }
+      }
+      if (sql.startsWith("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SCHEMATA")) {
+        return { data: { rows: [["1"]] } }
+      }
       if (/CREATE TABLE/i.test(sql)) {
         if (createFailure) throw new Error("CREATE TABLE denied")
         createTableSqls.push(sql)
@@ -112,6 +121,7 @@ const DS_BY_NAME: Record<string, { id: number; name: string; dsType: number }> =
   es_sink: { id: 600, name: "es_sink", dsType: 13 },
   kafka_sink: { id: 700, name: "kafka_sink", dsType: 2 },
   kafka_src: { id: 800, name: "kafka_src", dsType: 2 },
+  sqlserver_sink: { id: 900, name: "sqlserver_sink", dsType: 8 },
 }
 mock.module("../src/commands/datasource.js", () => ({
   ...actualDatasource,
@@ -338,6 +348,15 @@ describe("integration setup: sink table auto-create guard", () => {
     expect(getDdlCalls).toBe(0)
     expect(saveContentCalls.length).toBe(1)
   })
+
+  test.each([true, false])("SQL Server count probe honors table existence (%s)", async (exists) => {
+    sinkTableExists = exists
+    const result = await execute(SINGLE_BASE.replace("mysql_sink", "sqlserver_sink"))
+    expect(result.exitCode).toBe(exists ? 0 : 2)
+    if (!exists) expect(result.output).toContain("SINK_TABLE_REQUIRED")
+    expect(getDdlCalls).toBe(0)
+    expect(saveContentCalls).toHaveLength(exists ? 1 : 0)
+  })
 })
 
 describe("integration edit: sync VC handling", () => {
@@ -372,7 +391,7 @@ describe("integration setup: elasticsearch → lakehouse", () => {
   const ES_BASE =
     "task integration setup 12345 --sync-type single " +
     "--source-datasource es_src --source-table demo_es_index " +
-    "--sink-datasource lakehouse_sink --sink-schema automated_test --sink-table demo_es_sink " +
+    "--sink-datasource lakehouse_sink --sink-schema etl0 --sink-table events " +
     "--write-mode OVERWRITE --format json"
 
   test("creates the absent Lakehouse table before requesting paired metadata", async () => {
@@ -385,7 +404,7 @@ describe("integration setup: elasticsearch → lakehouse", () => {
     // The service converts source types; paired metadata may only read an existing sink.
     expect(getDdlCalls).toBe(1)
     expect(createTableSqls.length).toBe(1)
-    expect(createTableSqls[0]).toContain("CREATE TABLE automated_test.demo_es_sink")
+    expect(createTableSqls[0]).toContain("CREATE TABLE etl0.events")
     expect(createTableSqls[0]).toContain("`keyword` string")
     expect(createTableSqls[0]).toContain("`unsigned` DECIMAL(20,0)")
     // Saved content carries ES-shaped source.params.
@@ -400,13 +419,13 @@ describe("integration setup: elasticsearch → lakehouse", () => {
     expect((job0.source as Record<string, unknown>).namespace).toBe("--")
   })
 
-  test("existing Lakehouse sink table skips creation", async () => {
-    sinkTableExists = true
+  test("existing Lakehouse sink table skips server DDL and creation", async () => {
     metaSinkColumns = [{ name: "keyword", type: "string" }]
     const result = await execute(ES_BASE)
     if (result.exitCode !== 0) console.log(result.output)
     expect(result.exitCode).toBe(0)
-    expect(createTableSqls.length).toBe(0)
+    expect(getDdlCalls).toBe(0)
+    expect(sqlCalls).toEqual(["SHOW SCHEMAS LIKE 'etl0'", "SHOW TABLES IN `etl0` LIKE 'events'"])
     expect(saveContentCalls.length).toBe(1)
   })
 

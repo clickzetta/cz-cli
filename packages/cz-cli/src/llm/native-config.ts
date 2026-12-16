@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
-import { parse as parseTOML, stringify as stringifyTOML } from "smol-toml"
+import { parse as parseTOML } from "smol-toml"
+import { mutateProfilesFile } from "../connection/profile-store.js"
 import {
   CLICKZETTA_DEFAULT_GATEWAY_URL,
   CLICKZETTA_PROVIDER_NAME,
@@ -330,7 +331,7 @@ export function migrateProfilesLlmToJson(): string[] {
 
   if (migrated.length === 0) {
     // Still clean up: profiles.toml carried [llm.*] but all already in llm.json.
-    stripProfilesLlm(root, tomlPath)
+    stripProfilesLlm(root)
     return []
   }
 
@@ -345,25 +346,21 @@ export function migrateProfilesLlmToJson(): string[] {
   }
 
   writeLlmConfig(config)
-  stripProfilesLlm(root, tomlPath)
+  stripProfilesLlm(root)
   return migrated
 }
 
-// Remove `llm` + `default_llm` from an already-parsed profiles.toml root and
-// rewrite the file (atomic, 0600). Best-effort: profiles.toml is machine-managed.
-function stripProfilesLlm(root: Record<string, unknown>, tomlPath: string) {
+// Remove `llm` + `default_llm` from profiles.toml under the shared file lock
+// so concurrent OAuth token rotations are never overwritten. Best-effort.
+function stripProfilesLlm(root: Record<string, unknown>) {
   if (!("llm" in root) && !("default_llm" in root)) return
-  delete root.llm
-  delete root.default_llm
   try {
-    const tmp = tomlPath + ".tmp." + Date.now()
-    writeFileSync(tmp, stringifyTOML(root) + "\n", { encoding: "utf-8", mode: 0o600 })
-    renameSync(tmp, tomlPath)
-    try {
-      chmodSync(tomlPath, 0o600)
-    } catch {
-      // non-POSIX fs
-    }
+    mutateProfilesFile((current) => {
+      if (!("llm" in current) && !("default_llm" in current)) return undefined
+      delete current.llm
+      delete current.default_llm
+      return current
+    })
   } catch {
     // best-effort: leaving stale [llm.*] is harmless (llm.json is the source of truth)
   }

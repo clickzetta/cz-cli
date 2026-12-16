@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 
-import { clearTokenCache, getToken } from "../src/auth/token.js"
+import { clearTokenCache, forceRefreshToken, getToken } from "../src/auth/token.js"
 import type { AuthToken, ConnectionConfig, TokenStore } from "../src/types/index.js"
 
 /**
@@ -256,5 +256,41 @@ describe("token refresh (getToken)", () => {
     // ...just a fresh full login.
     expect(calls.login).toBe(2)
     expect(second.token).toBe("legacy-token")
+  })
+
+  test("Scenario E: TokenStore.withLock double-checks latest persisted token before calling /oauth2/token", async () => {
+    const calls = buildFetch({
+      login: () => ({ token: "legacy", userId: 7, instanceId: 9, expireTime: 999 }),
+      token: () => ({ body: { error: "should_not_be_called" }, status: 400 }),
+    })
+
+    let persisted: AuthToken | undefined = seededOAuthToken(now)
+    now += 800_000
+    const lockedStore: TokenStore = {
+      load: () => persisted,
+      save: (t) => { persisted = t },
+      clear: () => { persisted = undefined },
+      withLock: async (fn) => {
+        // Simulate another process publishing a fresh rotated token right before we acquire the lock.
+        persisted = {
+          token: "access-peer",
+          refreshToken: "refresh-peer",
+          instanceId: 9,
+          userId: 7,
+          expireTimeMs: 900_000,
+          obtainedAt: now,
+        }
+        return fn()
+      },
+    }
+
+    const cfg: ConnectionConfig = { ...config(), pat: "", username: "", password: "", tokenStore: lockedStore, cacheKey: "shared" }
+    const adopted = await getToken(cfg)
+    expect(adopted.token).toBe("access-peer")
+    expect(calls.tokenGrants).toEqual([])
+
+    const adoptedOn401 = await forceRefreshToken(cfg, "access-1")
+    expect(adoptedOn401.token).toBe("access-peer")
+    expect(calls.tokenGrants).toEqual([])
   })
 })

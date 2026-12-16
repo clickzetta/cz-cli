@@ -13,7 +13,7 @@ import * as Profile from "./connection/profile-context.js"
 import { EXIT_BIZ_ERROR, isHandledCliError, parseOutputArgs, renderOutput, renderErrorOutput } from "./output/index.js"
 import { registerCommands } from "./register-commands.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
-import { TASK_PARAM_FLAG, TASK_PARAMS_FLAG } from "./task-param-args.js"
+import { TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAMS_FLAG } from "./task-param-args.js"
 import { trackCommand, parseTrackingArgs } from "./telemetry.js"
 
 interface CliRuntime {
@@ -823,8 +823,9 @@ export async function runCliWithTracking(rawArgs: string[]): Promise<void> {
       // even when a bare or repeated flag has no redaction marker in the parsed map.
       const hasParam = usageError && rawArgs.some((arg) => TASK_PARAM_FLAG.test(arg))
       const hasParams = usageError && rawArgs.some((arg) => TASK_PARAMS_FLAG.test(arg))
-      const trackedArgs = hasParam || hasParams
-        ? { ...(hasParam && { param: "<redacted>" }), ...(hasParams && { params: "<redacted>" }) }
+      const hasParamType = usageError && rawArgs.some((arg) => TASK_PARAM_TYPE_FLAG.test(arg))
+      const trackedArgs = hasParam || hasParams || hasParamType
+        ? { ...(hasParam && { param: "<redacted>" }), ...(hasParams && { params: "<redacted>" }), ...(hasParamType && { "param-type": "<redacted>" }) }
         : args
       await track(false, err instanceof Error ? err.message : `exit_code=${process.exitCode ?? 1}`, trackedArgs)
     }

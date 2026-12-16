@@ -4,7 +4,7 @@ import { HandledCliError, parseOutputArgs, renderErrorOutput } from "./output/in
 import { KNOWN_GLOBAL_FLAGS, INVOCATION_ARGS_KEY } from "./cli.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
 import { UsageError } from "./usage-error.js"
-import { TASK_PARAM_FLAG, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
+import { isMissingTaskParamTypeValue, TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAM_TYPE_USAGE, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
 
 // Re-exported so the opencode agent runtime (which imports commandGroup from
 // this module) can catch the sentinel at its own parse boundaries. See
@@ -34,6 +34,7 @@ export function commandGroup<T>(yargs: Argv<T>, commandName: string): Argv<T> {
     .strictCommands()
     .strictOptions()
     .fail((msg, err, failYargs) => {
+      if (isMissingTaskParamTypeValue(err)) err = new UsageError(TASK_PARAM_TYPE_USAGE)
       // See cli.ts's fail handler: UsageError is our own validation speaking, so
       // it renders as USAGE_ERROR; every other error keeps propagating.
       if (err && !(err instanceof UsageError)) throw err
@@ -59,6 +60,7 @@ export function commandGroup<T>(yargs: Argv<T>, commandName: string): Argv<T> {
       if (!err) {
         if (outputArgsSource.some((arg) => TASK_PARAMS_FLAG.test(arg))) msg = TASK_PARAMS_USAGE
         else if (outputArgsSource.some((arg) => TASK_PARAM_FLAG.test(arg))) msg = TASK_PARAM_USAGE
+        else if (outputArgsSource.some((arg) => TASK_PARAM_TYPE_FLAG.test(arg))) msg = TASK_PARAM_TYPE_USAGE
       }
 
       // Distinguish the two yargs failure shapes so we suggest the right thing:
