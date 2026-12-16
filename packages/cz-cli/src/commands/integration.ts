@@ -210,7 +210,11 @@ function firstScalar(data: unknown): unknown {
   return cur
 }
 
-function interpretExists(dsType: number, raw: unknown): boolean {
+function interpretExists(dsType: number, sql: string, raw: unknown): boolean {
+  if (sql.startsWith("SHOW ")) {
+    const rows = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Json).rows : raw
+    return Array.isArray(rows) && rows.length > 0
+  }
   const value = firstScalar(raw)
   if (value === undefined || value === null) return false
   // PostgreSQL family: EXISTS → boolean / "t" / "true"
@@ -222,12 +226,12 @@ function interpretExists(dsType: number, raw: unknown): boolean {
     const s = String(value).toLowerCase()
     return s.includes("true") || !s.includes("-1")
   }
-  // COUNT-based (Oracle/SQLServer/Lakehouse/ClickHouse) and SHOW-based families
+  // COUNT (Oracle/SQL Server) and EXISTS (ClickHouse) return scalar values.
   if (typeof value === "number") return value > 0
   if (typeof value === "boolean") return value
   if (typeof value === "string") {
     const nums = value.match(/\d+/)
-    if ([17, 8, 1].includes(dsType) && nums) return parseInt(nums[0], 10) > 0
+    if ([17, 8].includes(dsType) && nums) return parseInt(nums[0], 10) > 0
     return value.trim().length > 0
   }
   return Boolean(value)
@@ -242,12 +246,8 @@ async function tableExists(
 ): Promise<boolean> {
   const sql = checkTableSql(dsType, schema, table)
   if (!sql) return false
-  try {
-    const resp = await executeDatasourceSql(sc, datasourceId, sql)
-    return interpretExists(dsType, resp.data)
-  } catch {
-    return false
-  }
+  const resp = await executeDatasourceSql(sc, datasourceId, sql)
+  return interpretExists(dsType, sql, resp.data)
 }
 
 async function schemaExists(
@@ -258,12 +258,8 @@ async function schemaExists(
 ): Promise<boolean> {
   const sql = checkSchemaSql(dsType, schema)
   if (!sql) return true // unsupported probe → assume present, don't block
-  try {
-    const resp = await executeDatasourceSql(sc, datasourceId, sql)
-    return interpretExists(dsType, resp.data)
-  } catch {
-    return false
-  }
+  const resp = await executeDatasourceSql(sc, datasourceId, sql)
+  return interpretExists(dsType, sql, resp.data)
 }
 
 async function ensureSchema(
@@ -350,8 +346,8 @@ async function createSinkTableFromSource(
   return "created"
 }
 
-/** Create a Lakehouse sink table from typed column metadata (used when the source can't
- *  produce a mirrorable DDL, e.g. Elasticsearch). No-op if the table already exists.
+/** Create a Lakehouse sink table for a Kafka source from typed column metadata.
+ *  No-op if the table already exists.
  *  `columns` come from getColumnMapMeta's sinkMeta — each has a `name` and a Lakehouse `type`. */
 async function createLakehouseSinkFromColumns(
   sc: StudioConfig,
@@ -948,7 +944,8 @@ export function registerTaskIntegrationCommands(taskYargs: Argv<GlobalArgs>): Ar
         "setup <task>",
         "Configure an integration sync task's content (single-table / multi-table / whole-db). " +
           "Single-table supports Lakehouse, relational (MySQL/PostgreSQL/…), Elasticsearch (--source-filter/--source-batch-size as source; --sink-batch-size/--sink-id-rule as sink), and Kafka (--source-mode/--source-group-id/--source-end-mode as source; codec-json as sink). " +
-          "Sink tables are auto-created only for Lakehouse targets (mirrored from the source, or built from column metadata for ES/Kafka sources); relational tables, ES indexes, and Kafka topics must be pre-created. " +
+          "For single-table sync, missing Lakehouse sink tables are created from server-generated DDL for Elasticsearch sources, column metadata for Kafka sources, or mirrored DDL for other sources. " +
+          "Relational tables, Elasticsearch indexes, and Kafka topics must be created before setup. " +
           "Create the task first with: cz-cli task create <name> --type INTEGRATION (single) or --type MULTI_DI (multi/whole_db).",
         (y) =>
           y
@@ -1115,8 +1112,24 @@ export function registerTaskIntegrationCommands(taskYargs: Argv<GlobalArgs>): Ar
                 error(code, hint, { format, exitCode: 2 })
                 return
               }
+            } else if (isEsSource) {
+              // getDdl converts ES metadata to Lakehouse types on the server. Paired
+              // metadata reads the sink table, so create it before requesting mapping.
+              await createSinkTableFromSource(
+                sc,
+                { id: sourceDs.id, dsType: sourceDs.dsType, schema: sourceSchema, table: sourceTable },
+                { id: sinkDs.id, dsType: sinkDs.dsType, schema: sinkSchema, table: sinkTable },
+                execOptions,
+                partitionColumn,
+                format,
+              )
+              meta = await getColumnMapMeta(
+                sc,
+                { dsType: sourceDs.dsType, id: sourceDs.id, schema: sourceSchema, table: sourceTable },
+                { dsType: sinkDs.dsType, id: sinkDs.id, schema: sinkSchema, table: sinkTable },
+              )
             } else if (schemalessSource) {
-              // Elasticsearch/Kafka sources can't produce a mirrorable DDL. Fetch column
+              // Kafka sources can't produce a mirrorable DDL. Fetch column
               // metadata first (it returns the typed Lakehouse sink columns), then build the
               // Lakehouse sink table from those columns.
               meta = await getColumnMapMeta(
