@@ -14,6 +14,13 @@ import {
   saveFlowNodeContent, getFlowNodeDetail, saveFlowNodeConfig,
   getInstanceStats, getTaskRunStats,
   getAllDownstream, previewScheduleInstanceTimes,
+  cdcSavedVersions,
+  checkMergeRule,
+  getSavedCdcMergeObjects,
+  startMergeRuleEdit,
+  cacheMergeRule,
+  saveMergeTaskContent,
+  type MergeRule,
   startCdcTask,
   stopCdcTask,
   getCdcTaskRunStatus,
@@ -22,6 +29,7 @@ import {
   stopRealtimeTask,
   listPgPublications,
   taskPreCheck,
+  listVclusters,
   resolveVclusterId,
   studioRequest,
   type StudioConfig,
@@ -1073,6 +1081,61 @@ function studioScheduleFieldsFromCron(cronResult: CronResult, activeStartTime: u
   }
 }
 
+/**
+ * The saved schedule config of an existing task as saveTaskConfig params, so a save that
+ * changes one field does not reset the others to the SDK's creation defaults.
+ */
+async function existingMergeTaskConfig(sc: StudioConfig, fileId: number) {
+  const resp = await getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId })
+  if (!isRecord(resp.data)) throw new Error(`Cannot read the saved schedule for task ${fileId}.`)
+  const old = resp.data
+  const str = (v: unknown) => (v == null ? undefined : String(v))
+  const num = (v: unknown) => (v == null || v === "" ? undefined : Number(v))
+  const date = (value: unknown) => {
+    const saved = str(value)?.trim()
+    return saved && /^\d{4}-\d{2}-\d{2}$/.test(saved) ? formatIsoStartOfDay(saved) : saved || undefined
+  }
+  return {
+    fileDescription: str(old.fileDescription),
+    cronExpress: str(old.cronExpress),
+    activeStartTime: date(old.activeStartTime),
+    activeEndTime: date(old.activeEndTime),
+    ownerCnName: str(old.ownerCnName),
+    ownerEnName: str(old.ownerEnName),
+    schemaName: str(old.schemaName),
+    etlVcCode: str(old.etlVcCode),
+    etlVcId: str(old.etlVcId),
+    retryCount: num(old.retryCount),
+    retryIntervalTime: num(old.retryIntervalTime),
+    retryIntervalTimeUnit: str(old.retryIntervalTimeUnit),
+    rerunProperty: str(old.rerunProperty),
+    selfDependsJob: num(old.selfDependsJob),
+    executeTimeout: num(old.executeTimeout),
+    executeTimeoutUnit: str(old.executeTimeoutUnit),
+    dataFileInputListReqs: configList(old.dataFileDependencyDTOS).map(normalizeDependencyStrategy),
+    dataFileOutputListReqs: configList(old.fileOutputTableDTOS),
+    configProperties: old.configProperties,
+    taskPriority: str(old.taskPriority),
+    dependencyTimeout: num(old.dependencyTimeout),
+    dependencyTimeoutUnit: str(old.dependencyTimeoutUnit),
+    connectionParam: str(old.connectionParam),
+    scheduleRateType: num(old.scheduleRateType),
+    scheduleType: num(old.scheduleType),
+    scheduleConfigType: num(old.scheduleConfigType),
+    triggerType: num(old.triggerType),
+    ...existingStudioScheduleFields(old),
+  }
+}
+
+function mergeTaskContentMatches(saved: unknown, requested: unknown) {
+  if (typeof saved !== "string") return isDeepStrictEqual(saved, requested)
+  try {
+    return isDeepStrictEqual(JSON.parse(saved), requested)
+  } catch {
+    return false
+  }
+}
+
 const scheduleCreatedTypeOption = {
   type: "string",
   describe: "Schedule activation: 1=next day (T+1), 2=after publish; preserves existing mode when omitted",
@@ -1750,6 +1813,353 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             }, { format, aiMessage: `MERGE task saved. SKIPPED status only matches skipped if/condition upstream tasks. Deploy when ready: cz-cli task deploy ${fileId} -y` })
           } catch (err) {
             reportTaskError(err, format)
+          }
+        },
+      )
+      .command(
+        "create-merge-sync <name>",
+        "Create a multi-table merge realtime task (MULTI_REALTIME, pipelineType=2): source tables merged into one Lakehouse table",
+        (y) =>
+          y
+            .positional("name", { type: "string", demandOption: true, describe: "Task name" })
+            .option("folder", { type: "string", demandOption: true, describe: "Folder ID or name" })
+            .option("source", { type: "string", demandOption: true, describe: "Source MySQL-family datasource name or ID" })
+            .option("tables", { type: "string", demandOption: true, describe: "Comma-separated source table names merged into the target table" })
+            .option("source-db", { type: "string", demandOption: true, describe: "Source MySQL database holding --tables" })
+            .option("extra-source", { type: "array", string: true, describe: "Another source merged into the same target, as <datasource>:<database>:<t1,t2>. Repeatable." })
+            .option("target", { type: "string", describe: "Target Lakehouse datasource name or ID (auto-resolves if omitted)" })
+            .option("target-schema", { type: "string", demandOption: true, describe: "Target Lakehouse schema" })
+            .option("target-table", { type: "string", demandOption: true, describe: "Target (merged) Lakehouse table" })
+            .option("merge-into", { type: "boolean", default: false, describe: "Write with periodic MERGE INTO (sinkConnection.syncMode=2, flinkx MULTI_STREAM_V4); default is direct write (V3)" })
+            .option("merge-vc", { type: "string", default: "DEFAULT", describe: "Virtual cluster for MERGE INTO (with --merge-into)" })
+            .option("merge-interval", { type: "number", default: 5, describe: "MERGE INTO interval in minutes (with --merge-into)" })
+            .option("vc", { type: "string", describe: "INTEGRATION virtual cluster name or ID for CDC execution. Required when creating a draft or if the existing task has no execution cluster." })
+            .option("task-id", { type: "number", describe: "Configure this existing MULTI_REALTIME task (e.g. one left unconfigured by a failed run) instead of creating one" })
+            .option("description", { type: "string", describe: "Task description" }),
+        async (argv) => {
+          const format = argv.format
+          const existingTask = argv["task-id"] != null
+          const vcName = argv.vc?.trim()
+          if (!existingTask && !vcName) {
+            error("INVALID_ARGUMENTS", "--vc is required for a new draft. Specify an INTEGRATION virtual cluster.", { format, exitCode: 2 })
+            return
+          }
+          let fileId: number | undefined
+          try {
+            const sc = await ctx(argv)
+            let existingDraft: ReturnType<typeof draftParameters> | undefined
+            if (existingTask) {
+              fileId = await resolveTaskId(sc, String(argv["task-id"]), format ?? "json")
+              const detail = await getTaskDetail(sc, fileId)
+              const outer = isRecord(detail.data) ? detail.data : {}
+              const task = isRecord(outer.taskDetail) ? outer.taskDetail : outer
+              const fileType = Number(task.fileType ?? outer.fileType ?? 0)
+              if (fileType !== StudioFileType.MultipleRISync || task.nodeId) {
+                error("NOT_A_CDC_PIPELINE", `Task ${fileId} must be a standalone MULTI_REALTIME task (fileType 281).`, {
+                  format,
+                  extra: { task_id: fileId },
+                })
+                return
+              }
+              const projectId = task.projectId ?? outer.projectId
+              if (typeof projectId !== "number" && typeof projectId !== "string") {
+                error("INVALID_RESPONSE", `Cannot read the owning project for task ${fileId}.`, {
+                  format,
+                  extra: { task_id: fileId },
+                })
+                return
+              }
+              if (String(projectId) !== String(sc.projectId)) {
+                error("INVALID_ARGUMENTS", `Task ${fileId} belongs to project ${projectId}. Select its workspace before using --task-id (active project: ${sc.projectId}).`, {
+                  format,
+                  exitCode: 2,
+                  extra: { task_id: fileId },
+                })
+                return
+              }
+              existingDraft = draftParameters(detail.data)
+            }
+
+            const schedule = fileId == null ? undefined : await existingMergeTaskConfig(sc, fileId)
+            const executionVc = vcName || schedule?.etlVcCode?.trim() || String(schedule?.etlVcId ?? "").trim()
+            if (!executionVc) {
+              error("INVALID_ARGUMENTS", `Task ${fileId} has no saved execution cluster. Supply --vc with an INTEGRATION virtual cluster and rerun with --task-id ${fileId}.`, { format, exitCode: 2, extra: { task_id: fileId } })
+              return
+            }
+            const vc = (await listVclusters(sc)).find((cluster) => cluster.name === executionVc || String(cluster.id) === executionVc)
+            if (!vc?.id || !String(vc.type).toUpperCase().includes("INTEGRATION")) {
+              error("INVALID_ARGUMENTS", `Virtual cluster '${executionVc}' is unavailable for CDC execution. Specify an INTEGRATION virtual cluster with --vc.`, { format, exitCode: 2 })
+              return
+            }
+
+            const MYSQL_TYPES = new Set([5, 17, 18, 19, 39])
+            const sourceDs = await resolveDatasource(sc, String(argv.source))
+            if (!sourceDs.dsType || !MYSQL_TYPES.has(sourceDs.dsType)) {
+              error("UNSUPPORTED_DATASOURCE", `create-merge-sync supports MySQL-family sources only (dsType 5,17,18,19,39); '${argv.source}' has dsType=${sourceDs.dsType}.`, { format, exitCode: 2 }); return
+            }
+            const tables = String(argv.tables).split(",").map((s) => s.trim()).filter(Boolean)
+            if (!tables.length) {
+              error("INVALID_ARGUMENTS", "--tables must list at least one source table.", { format, exitCode: 2 }); return
+            }
+            const sources = [{ ds: sourceDs, db: String(argv["source-db"]), tables }]
+            for (const raw of (argv["extra-source"] as string[] | undefined) ?? []) {
+              const [dsName, db, tableList] = String(raw).split(":")
+              const extraTables = (tableList ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+              if (!dsName || !db || !extraTables.length) {
+                error("INVALID_ARGUMENTS", `--extra-source '${raw}' must be <datasource>:<database>:<t1,t2>.`, { format, exitCode: 2 }); return
+              }
+              const ds = await resolveDatasource(sc, dsName)
+              if (!ds.dsType || !MYSQL_TYPES.has(ds.dsType)) {
+                error("UNSUPPORTED_DATASOURCE", `create-merge-sync supports MySQL-family sources only; '${dsName}' has dsType=${ds.dsType}.`, { format, exitCode: 2 }); return
+              }
+              if (sources.some((s) => s.ds.id === ds.id)) {
+                error("INVALID_ARGUMENTS", `Datasource '${dsName}' is listed twice; put all its tables in one source.`, { format, exitCode: 2 }); return
+              }
+              sources.push({ ds, db, tables: extraTables })
+            }
+            const targetSchema = String(argv["target-schema"])
+            const targetTable = String(argv["target-table"])
+            const mergeInto = argv["merge-into"] as boolean
+
+            let target: { id: number; name: string }
+            if (argv.target) {
+              const targetDs = await resolveDatasource(sc, String(argv.target))
+              if ((targetDs.dsType ?? 1) !== 1) {
+                error("INVALID_ARGUMENTS", `'${targetDs.name}' is not a Lakehouse datasource.`, { format, exitCode: 2 }); return
+              }
+              target = { id: targetDs.id, name: targetDs.name }
+            } else {
+              const lhDs = await autoResolveLakehouseDs(sc)
+              if (!lhDs) {
+                error("DATASOURCE_NOT_FOUND", "No Lakehouse datasource found. Please specify --target.", { format, exitCode: 2 }); return
+              }
+              target = lhDs
+            }
+            let mergeVcId: string | undefined
+            if (mergeInto) {
+              mergeVcId = await resolveVclusterId(sc, String(argv["merge-vc"]))
+              if (!mergeVcId) {
+                error("INVALID_ARGUMENTS", `Virtual cluster '${argv["merge-vc"]}' not found for --merge-vc.`, { format, exitCode: 2 }); return
+              }
+            }
+
+            if (fileId == null) {
+              const folderRaw = (argv.folder as string).trim()
+              const folderId = /^\d+$/.test(folderRaw)
+                ? parseInt(folderRaw, 10)
+                : await resolveFolderIdByName(sc, folderRaw, format)
+              const existing = await listTasks(sc, { projectId: sc.projectId, page: 1, pageSize: 50, folderId, fileName: argv.name as string })
+              const existingData = (existing.data && typeof existing.data === "object" ? existing.data : {}) as Record<string, unknown>
+              const existingList = Array.isArray(existingData.list) ? existingData.list as Record<string, unknown>[] : []
+              if (existingList.find(t => String(t.dataFileName ?? t.fileName ?? "") === argv.name)) {
+                error("DUPLICATE_TASK", `Task '${argv.name}' already exists in this folder.`, { format, exitCode: 2 }); return
+              }
+              const created = await createTask(sc, {
+                fileType: String(StudioFileType.MultipleRISync),
+                createdBy: String(sc.userId),
+                projectId: sc.projectId,
+                dataFileName: argv.name as string,
+                fileDescription: argv.description as string | undefined,
+                dataFolderId: folderId,
+                workspaceName: sc.workspaceName,
+              })
+              fileId = Number(created.data)
+            }
+            const pipelineId = fileId
+
+            // One rule per source datasource. For MySQL sources rocket matches the database as the
+            // schema (namespace) level.
+            const rules: MergeRule[] = sources.map((s) => ({
+              datasourceExpression: { exact: [s.ds.id] },
+              dbExpression: {},
+              schemaExpression: { exact: [s.db] },
+              tableExpression: { exact: s.tables },
+            }))
+            const check = await checkMergeRule(sc, { pipelineId, projectId: sc.projectId, virtualSchema: targetSchema, virtualTable: targetTable, pipelineRule: rules })
+            const sourceKey = (id: number, db: string, table: string) => JSON.stringify([String(id), db, table])
+            const expected = new Map(sources.flatMap((source) => source.tables.map((table) => [
+              sourceKey(source.ds.id, source.db, table),
+              `${source.ds.name}:${source.db}.${table}`,
+            ] as const)))
+            const preview = Array.isArray(check.previewObjectVos) ? check.previewObjectVos : []
+            const matched = new Set(preview.map((source) => sourceKey(source?.sourceDatasourceId, source?.namespace, source?.dataObject)))
+            const missing = [...expected].flatMap(([key, label]) => matched.has(key) ? [] : [label])
+            const unexpected = [...matched].some((key) => !expected.has(key))
+            if (check.valid !== true || !check.tableListStr || !check.tableSchemaStr || missing.length || unexpected) {
+              const reason = check.valid !== true ? "" : missing.length
+                ? ` Missing source tables: ${missing.join(", ")}.`
+                : unexpected ? " Studio returned source tables outside the requested selection." : ""
+              error("MERGE_RULE_INVALID", `Merge rule check failed for ${targetSchema}.${targetTable}.${reason} Fix the rule and rerun with --task-id ${pipelineId}.`, {
+                format,
+                exitCode: 2,
+                extra: { task_id: pipelineId, check },
+              })
+              return
+            }
+
+            const matchedCount = matched.size
+            const content = {
+              templateKey: 1,
+              userParams: {},
+              pipelineType: 2,
+              heterogeneous: false,
+              supportNoPK: false,
+              dynamicFlag: false,
+              sourceConnection: {
+                datasource: sources.map((s) => ({ datasourceId: s.ds.id, datasourceName: s.ds.name, type: s.ds.dsType })),
+                params: { readMode: "BINLOG", dsType: sourceDs.dsType, supportNoPK: false, heterogeneous: false, operatorType: "source" },
+              },
+              sinkConnection: {
+                datasourceId: target.id,
+                datasourceName: target.name,
+                type: 1,
+                syncMode: mergeInto ? 2 : 1,
+                ...(mergeInto && {
+                  mergeVcId,
+                  mergeVcCode: String(argv["merge-vc"]),
+                  mergeIntervalMinutes: argv["merge-interval"] as number,
+                }),
+                params: { dsType: 1, operatorType: "sink" },
+              },
+              nameRule: { schema: { mode: "2" }, table: { mode: "1" } },
+              setting: { groupingStrategy: { strategy: "SIZE", batchSize: 10, connections: 4 } },
+              sourceEventTypes: ["c", "u", "d"],
+              dirtyDataEnabled: false,
+              syncAllAtFirst: true,
+              jobs: [{
+                source: { dataObject: targetTable, namespace: targetSchema, columns: [] },
+                sink: { dataObject: targetTable, namespace: targetSchema, columns: [] },
+              }],
+              pipelineRule: [{ virtualSchema: targetSchema, virtualTable: targetTable, rule: rules, tc: matchedCount }],
+            }
+
+            const scheduleChanged = !schedule?.activeStartTime || !schedule.activeEndTime ||
+              schedule.etlVcCode !== vc.name || schedule.etlVcId !== String(vc.id)
+            const contentUnchanged = mergeTaskContentMatches(
+              existingDraft?.taskDetail.fileContent ?? existingDraft?.detail.fileContent,
+              content,
+            )
+            const draftGuard = (task: Record<string, unknown> | undefined) =>
+              typeof task?.draftRevision === "string" && task.draftRevision && typeof task.currentVersion === "number"
+                ? { baseVersion: task.currentVersion, expectedDraftRevision: task.draftRevision }
+                : {}
+            // A schedule save creates a version without a snapshot. Unchanged content cannot attach one.
+            if (scheduleChanged && contentUnchanged) {
+              error("CDC_SCHEDULE_ONLY_UPDATE", `Task ${pipelineId} has the requested merge definition. Studio cannot attach its snapshot after a schedule-only update. Keep the saved schedule, or rerun with --task-id ${pipelineId} and an intended merge definition change.`, {
+                format,
+                exitCode: 2,
+                extra: { task_id: pipelineId },
+              })
+              return
+            }
+
+            if (scheduleChanged) {
+              const savedDescription = existingDraft?.taskDetail.fileDescription ?? existingDraft?.detail.fileDescription
+              await saveTaskConfig(sc, {
+                ...schedule,
+                dataFileId: pipelineId,
+                projectId: sc.projectId,
+                updateBy: String(sc.userId),
+                instanceName: sc.instanceName,
+                fileDescription: existingTask
+                  ? schedule?.fileDescription ?? (typeof savedDescription === "string" ? savedDescription : undefined)
+                  : argv.description,
+                activeStartTime: schedule?.activeStartTime ?? formatIsoStartOfDay(undefined),
+                activeEndTime: schedule?.activeEndTime ?? "2099-01-01T00:00:00.000Z",
+                etlVcCode: vc.name,
+                etlVcId: vc.id,
+                ...draftGuard(existingDraft?.taskDetail),
+              })
+            }
+
+            if (!contentUnchanged) {
+              // Refresh after a schedule save. Studio replaces all three parameter lists on a content save.
+              const draft = scheduleChanged || !existingDraft
+                ? draftParameters((await getTaskDetail(sc, pipelineId)).data)
+                : existingDraft
+              const sessionUid = crypto.randomUUID()
+              await startMergeRuleEdit(sc, pipelineId, sessionUid)
+              await cacheMergeRule(sc, sessionUid, {
+                pipelineId,
+                virtualSchema: targetSchema,
+                virtualTable: targetTable,
+                tableListStr: check.tableListStr,
+                tableSchemaStr: check.tableSchemaStr,
+              })
+              await saveMergeTaskContent(sc, sessionUid, {
+                dataFileId: pipelineId,
+                dataFileContent: content,
+                projectId: sc.projectId,
+                updateBy: String(sc.userId),
+                instanceName: sc.instanceName,
+                paramValueList: draft.params,
+                inputParamValueList: getObjectList(draft.taskDetail.inputParamValueList ?? draft.detail.inputParamValueList),
+                outputParamValueList: getObjectList(draft.taskDetail.outputParamValueList ?? draft.detail.outputParamValueList),
+                ...draftGuard(draft.taskDetail),
+              })
+            }
+
+            const [versions, savedSchedule] = await Promise.all([
+              cdcSavedVersions(sc, pipelineId),
+              scheduleChanged ? existingMergeTaskConfig(sc, pipelineId) : schedule,
+            ])
+            const latest = Array.isArray(versions.data) ? versions.data[0] : undefined
+            if (latest?.cdcTaskRollbackAble !== true) {
+              error("CDC_MAPPING_SNAPSHOT_MISSING", `The latest saved version of task ${pipelineId} has no mapping snapshot. Do not deploy it. Rerun with --task-id ${pipelineId} and an intended merge definition change to rebuild the snapshot.`, {
+                format,
+                extra: { task_id: pipelineId },
+              })
+              return
+            }
+            if (!mergeTaskContentMatches(latest.fileContent, content) ||
+              savedSchedule?.etlVcCode !== vc.name || savedSchedule.etlVcId !== String(vc.id)) {
+              error("CDC_SAVE_READBACK_MISMATCH", `The latest saved definition or execution cluster for task ${pipelineId} does not match the request. Check the draft in Studio before deploying. To retry, use --task-id ${pipelineId}.`, {
+                format,
+                extra: { task_id: pipelineId },
+              })
+              return
+            }
+            if (contentUnchanged) {
+              const saved = await getSavedCdcMergeObjects({
+                ...sc,
+                customHeaders: { ...sc.customHeaders, czClientSessionUid: crypto.randomUUID() },
+              }, pipelineId, targetSchema, targetTable)
+              const savedSources = Array.isArray(saved.data)
+                ? new Set(saved.data.map((source) => sourceKey(source?.sourceDatasourceId, source?.namespace, source?.dataObject)))
+                : undefined
+              if (!savedSources || savedSources.size !== matchedCount || [...matched].some((key) => !savedSources.has(key))) {
+                error("CDC_MAPPING_CHANGED", `The saved mapping for task ${pipelineId} does not match the current preview. Rerun with --task-id ${pipelineId} and an updated merge definition before deploying.`, {
+                  format,
+                  extra: { task_id: pipelineId },
+                })
+                return
+              }
+            }
+
+            logOperation("task create-merge-sync", { ok: true })
+            success({
+              task_id: pipelineId,
+              task_name: argv.name,
+              pipeline_type: "multi-table merge",
+              write_mode: mergeInto ? "merge into (V4)" : "direct (V3)",
+              sources: sources.map((s) => ({ datasource: s.ds.name, database: s.db, tables: s.tables })),
+              target: { datasource: target.name, schema: targetSchema, table: targetTable },
+              matched_source_tables: matchedCount,
+              studio_url: studioUrl(sc, pipelineId),
+            }, {
+              format,
+              aiMessage: `Multi-table merge draft verified (id=${pipelineId}). Next: deploy with 'cz-cli task deploy ${pipelineId} -y', then start with 'cz-cli task start ${pipelineId}'.`,
+            })
+          } catch (err) {
+            if (fileId != null && !isHandledCliError(err)) {
+              const message = err instanceof Error ? err.message : String(err)
+              error("TASK_ERROR", `${message} To retry this draft, rerun with --task-id ${fileId}.`, {
+                format,
+                extra: { task_id: fileId },
+              })
+            } else {
+              reportTaskError(err, format)
+            }
           }
         },
       )

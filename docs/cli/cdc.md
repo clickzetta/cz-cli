@@ -1,6 +1,6 @@
 # Realtime CDC commands
 
-`task cdc` owns multi-table realtime tasks (fileType 281). MySQL and PostgreSQL
+`task cdc` configures and operates multi-table realtime tasks (fileType 281). MySQL and PostgreSQL
 sources support multi-table mirrors, whole-database mirrors, and rule-based
 merges into Lakehouse. Offline integration remains under `task integration`.
 Single-table Kafka streaming retains `task create-stream-sync`.
@@ -74,6 +74,38 @@ a task-specific inactive logical replication slot only when saving.
 Explicit database names must match the datasource and every previewed source.
 Slot activity accepts the backend's `t/f`, `true/false`, and `1/0` representations;
 an unknown activity state cannot be used for a new or changed configuration.
+
+## Create and configure a MySQL merge in one command
+
+`task create-merge-sync` creates a draft and merges explicitly named
+MySQL-family source tables into one Lakehouse target. Use `--source`,
+`--source-db`, and comma-separated `--tables` for the primary source. Repeat
+`--extra-source <datasource>:<database>:<t1,t2>` for additional datasources.
+Set the destination with `--target-schema` and `--target-table`.
+
+Supply an INTEGRATION cluster name or ID with `--vc` when creating a draft
+or configuring one without a saved execution cluster. With `--task-id`,
+the command can reuse a valid saved cluster. The task must belong to the active
+project, which the command verifies from the task detail before preview or
+writes. A schedule update preserves saved fields, including `scheduleType`
+and `scheduleConfigType`, and fills missing start and end dates. The command
+keeps the draft's saved description or uses `--description` when creating a draft.
+
+The Studio preview must match every requested datasource, database, and table,
+including each `--extra-source`, before the command saves the schedule or
+content. When the definition changes, the command saves any schedule changes
+first, then saves the content and mapping snapshot in the same edit session.
+It preserves the task, input, and output parameter lists and checks that the
+latest saved version has the requested definition and a mapping snapshot
+before reporting success.
+
+An unchanged retry verifies the latest version and its saved source mapping
+without rewriting the schedule, content, or snapshot. If the definition is
+unchanged but the schedule needs an update, the command stops before saving
+because Studio cannot attach a snapshot through an unchanged content save.
+Keep the saved schedule or retry with an intended definition change. If
+preview or configuration fails after creation, the error includes the draft
+ID and the `--task-id <id>` retry argument.
 
 ## Full and advanced configuration
 
