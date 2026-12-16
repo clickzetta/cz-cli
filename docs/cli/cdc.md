@@ -78,12 +78,17 @@ MySQL-family source tables into one Lakehouse target. Use `--source`,
 `--extra-source <datasource>:<database>:<t1,t2>` for additional datasources.
 Set the destination with `--target-schema` and `--target-table`.
 
-The command resolves an explicit `--vc` before creating or updating the task.
-An unknown cluster or a failed lookup stops the command before task changes.
-When updating with `--task-id`, saving a new execution cluster preserves the
-existing schedule fields. If Studio rejects the merge rule after draft
-creation, the error gives the draft ID. Fix the rule and rerun with
-`--task-id <id>` to configure that draft.
+Supply an INTEGRATION cluster name or ID with `--vc` when creating a draft
+or configuring one without a saved execution cluster. With `--task-id`,
+the command can reuse a valid saved cluster. A schedule update preserves saved
+fields and fills missing start and end dates.
+
+The Studio preview must match every requested datasource, database, and table,
+including each `--extra-source`, before the command saves the schedule or
+content. The command saves any schedule changes first, then saves content and
+the mapping snapshot in the same edit session, preserving the task, input,
+and output parameter lists. If preview or configuration fails after creation,
+the error includes the draft ID and the `--task-id <id>` retry argument.
 
 ## Full and advanced configuration
 

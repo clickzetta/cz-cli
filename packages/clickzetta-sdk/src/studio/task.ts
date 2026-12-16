@@ -1,4 +1,5 @@
 import type { StudioConfig } from "../types/index.js"
+import type { CdcPreviewResult } from "./cdc.js"
 import { studioRequest } from "./client.js"
 
 export interface ListTasksParams {
@@ -208,30 +209,30 @@ export function parseTaskDependencyOut(config: StudioConfig, params: ParseTaskDe
 }
 
 export function saveTaskContent(config: StudioConfig, params: SaveTaskContentParams) {
-  const content =
-    typeof params.dataFileContent === "string"
-      ? params.dataFileContent
-      : JSON.stringify(params.dataFileContent)
   return studioRequest(
     config,
     "/ide-admin/v1/dataFileConfiguration/saveDataFileConfiguration",
-    {
-      dataFileId: params.dataFileId,
-      dataFileContent: content,
-      collectType: 1,
-      onlySaveContent: 1,
-      projectId: params.projectId,
-      updateBy: params.updateBy,
-      instanceName: params.instanceName,
-      ...(params.paramValueList !== undefined && { paramValueList: params.paramValueList }),
-      ...(params.inputParamValueList !== undefined && { inputParamValueList: params.inputParamValueList }),
-      ...(params.outputParamValueList !== undefined && { outputParamValueList: params.outputParamValueList }),
-      ...(params.replaceEscapedChars !== undefined && { replace_escaped_chars: params.replaceEscapedChars }),
-      ...(params.adhocConfigs !== undefined && { adhocConfigs: params.adhocConfigs }),
-      ...(params.baseVersion !== undefined && { baseVersion: params.baseVersion }),
-      ...(params.expectedDraftRevision !== undefined && { expectedDraftRevision: params.expectedDraftRevision }),
-    },
+    taskContentBody(params),
   )
+}
+
+function taskContentBody(params: SaveTaskContentParams) {
+  return {
+    dataFileId: params.dataFileId,
+    dataFileContent: typeof params.dataFileContent === "string" ? params.dataFileContent : JSON.stringify(params.dataFileContent),
+    collectType: 1,
+    onlySaveContent: 1,
+    projectId: params.projectId,
+    updateBy: params.updateBy,
+    instanceName: params.instanceName,
+    ...(params.paramValueList !== undefined && { paramValueList: params.paramValueList }),
+    ...(params.inputParamValueList !== undefined && { inputParamValueList: params.inputParamValueList }),
+    ...(params.outputParamValueList !== undefined && { outputParamValueList: params.outputParamValueList }),
+    ...(params.replaceEscapedChars !== undefined && { replace_escaped_chars: params.replaceEscapedChars }),
+    ...(params.adhocConfigs !== undefined && { adhocConfigs: params.adhocConfigs }),
+    ...(params.baseVersion !== undefined && { baseVersion: params.baseVersion }),
+    ...(params.expectedDraftRevision !== undefined && { expectedDraftRevision: params.expectedDraftRevision }),
+  }
 }
 
 export function saveTaskConfig(config: StudioConfig, params: SaveTaskConfigParams) {
@@ -539,7 +540,7 @@ export interface CheckMergeRuleParams {
 }
 
 /** Result of rocket table check: the matched source tables and the unioned schema, cached on save. */
-export interface MergeRuleCheckResult {
+export interface MergeRuleCheckResult extends Pick<CdcPreviewResult, "previewObjectVos" | "objectMessages"> {
   valid?: boolean
   tableListStr?: string
   tableSchemaStr?: string
@@ -630,20 +631,12 @@ export function cacheMergeRule(config: StudioConfig, czClientSessionUid: string,
 export function saveMergeTaskContent(
   config: StudioConfig,
   czClientSessionUid: string,
-  params: Pick<SaveTaskContentParams, "dataFileId" | "dataFileContent" | "projectId" | "updateBy" | "instanceName">,
+  params: SaveTaskContentParams,
 ) {
   return studioRequest(
     config,
     "/ide-admin/v1/dataFileConfiguration/saveDataFileConfiguration",
-    {
-      dataFileId: params.dataFileId,
-      dataFileContent: typeof params.dataFileContent === "string" ? params.dataFileContent : JSON.stringify(params.dataFileContent),
-      collectType: 1,
-      onlySaveContent: 1,
-      projectId: params.projectId,
-      updateBy: params.updateBy,
-      instanceName: params.instanceName,
-    },
+    taskContentBody(params),
     { czClientSessionUid },
   )
 }

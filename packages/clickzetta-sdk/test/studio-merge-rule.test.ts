@@ -27,6 +27,13 @@ const config: StudioConfig = {
 }
 
 const rule = { datasourceExpression: { exact: [7] }, dbExpression: {}, schemaExpression: { exact: ["db"] }, tableExpression: { exact: ["t1"] } }
+const checked = {
+  finish: true,
+  valid: true,
+  tableListStr: '{0:{7:[{"name":"t1","namespace":"db"}]}}',
+  tableSchemaStr: '[{"columnName":"id","columnType":"INT","primary":true}]',
+  previewObjectVos: [{ sourceDatasourceId: 7, namespace: "db", dataObject: "t1" }],
+}
 
 describe("checkMergeRule", () => {
   test("starts an async check and polls its result until it finishes", async () => {
@@ -34,7 +41,7 @@ describe("checkMergeRule", () => {
     studioRequestMock
       .mockResolvedValueOnce({ code: 200, data: "uuid-1" })
       .mockResolvedValueOnce({ code: 200, data: { finish: false } })
-      .mockResolvedValueOnce({ code: 200, data: { finish: true, valid: true, tableListStr: "l", tableSchemaStr: "s" } })
+      .mockResolvedValueOnce({ code: 200, data: checked })
 
     const result = await checkMergeRule(
       config,
@@ -42,7 +49,7 @@ describe("checkMergeRule", () => {
       { intervalMs: 1 },
     )
 
-    expect(result).toMatchObject({ valid: true, tableListStr: "l", tableSchemaStr: "s" })
+    expect(result).toEqual(checked)
     const calls = studioRequestMock.mock.calls
     expect(calls).toHaveLength(3)
     expect(calls[0]?.[1]).toBe("/ide-admin/v1/timelyTask/pipeline/check/async")
@@ -81,12 +88,30 @@ describe("merge rule edit session", () => {
 
     await startMergeRuleEdit(config, 10, "sess-1")
     await cacheMergeRule(config, "sess-1", { pipelineId: 10, virtualSchema: "vs", virtualTable: "vt", tableListStr: "l", tableSchemaStr: "s" })
-    await saveMergeTaskContent(config, "sess-1", { dataFileId: 10, dataFileContent: { a: 1 }, projectId: 20, updateBy: "2", instanceName: "inst" })
+    const params = {
+      paramValueList: [{ paramKey: "task_param", paramValue: "value" }],
+      inputParamValueList: [{ paramKey: "input_param", dependencyId: "901", paramValue: "upstream_param" }],
+      outputParamValueList: [{ paramKey: "output_param", paramValue: "result" }],
+    }
+    await saveMergeTaskContent(config, "sess-1", {
+      dataFileId: 10,
+      dataFileContent: { a: 1 },
+      projectId: 20,
+      updateBy: "2",
+      instanceName: "inst",
+      ...params,
+    })
 
     const calls = studioRequestMock.mock.calls
     expect(calls[0]?.[1]).toBe("/ide-admin/v1/timelyTask/ruleContent/start/edit?pipelineId=10")
     for (const call of calls) expect(call[3]).toEqual({ czClientSessionUid: "sess-1" })
     expect(calls[1]?.[2]).toMatchObject({ pipelineId: 10, templateType: 1, pipelineType: 2, tableListStr: "l", tableSchemaStr: "s" })
-    expect(calls[2]?.[2]).toMatchObject({ dataFileId: 10, dataFileContent: '{"a":1}', onlySaveContent: 1 })
+    expect(calls[2]?.[2]).toMatchObject({
+      dataFileId: 10,
+      dataFileContent: '{"a":1}',
+      collectType: 1,
+      onlySaveContent: 1,
+      ...params,
+    })
   })
 })

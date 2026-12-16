@@ -1,5 +1,4 @@
 import type { Argv } from "yargs"
-import type { SaveTaskConfigParams } from "@clickzetta/sdk"
 import { commandGroup } from "../command-group.js"
 import { readFileSync } from "node:fs"
 import { isDeepStrictEqual } from "node:util"
@@ -1080,7 +1079,7 @@ function studioScheduleFieldsFromCron(cronResult: CronResult, activeStartTime: u
  * The saved schedule config of an existing task as saveTaskConfig params, so a save that
  * changes one field does not reset the others to the SDK's creation defaults.
  */
-async function existingMergeTaskConfig(sc: StudioConfig, fileId: number): Promise<SaveTaskConfigParams> {
+async function existingMergeTaskConfig(sc: StudioConfig, fileId: number) {
   const resp = await getTaskConfigDetail(sc, { projectId: sc.projectId, workspaceId: sc.workspaceId, dataFileId: fileId })
   if (!isRecord(resp.data)) throw new Error(`Cannot read the saved schedule for task ${fileId}.`)
   const old = resp.data
@@ -1091,16 +1090,14 @@ async function existingMergeTaskConfig(sc: StudioConfig, fileId: number): Promis
     return saved && /^\d{4}-\d{2}-\d{2}$/.test(saved) ? formatIsoStartOfDay(saved) : saved || undefined
   }
   return {
-    dataFileId: fileId,
-    projectId: sc.projectId,
-    updateBy: String(sc.userId),
-    instanceName: sc.instanceName,
     cronExpress: str(old.cronExpress),
     activeStartTime: date(old.activeStartTime),
     activeEndTime: date(old.activeEndTime),
     ownerCnName: str(old.ownerCnName),
     ownerEnName: str(old.ownerEnName),
     schemaName: str(old.schemaName),
+    etlVcCode: str(old.etlVcCode),
+    etlVcId: str(old.etlVcId),
     retryCount: num(old.retryCount),
     retryIntervalTime: num(old.retryIntervalTime),
     retryIntervalTimeUnit: str(old.retryIntervalTimeUnit),
@@ -1818,15 +1815,45 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             .option("merge-into", { type: "boolean", default: false, describe: "Write with periodic MERGE INTO (sinkConnection.syncMode=2, flinkx MULTI_STREAM_V4); default is direct write (V3)" })
             .option("merge-vc", { type: "string", default: "DEFAULT", describe: "Virtual cluster for MERGE INTO (with --merge-into)" })
             .option("merge-interval", { type: "number", default: 5, describe: "MERGE INTO interval in minutes (with --merge-into)" })
-            .option("vc", { type: "string", describe: "Virtual cluster name for CDC execution" })
+            .option("vc", { type: "string", describe: "INTEGRATION virtual cluster name or ID for CDC execution. Required when creating a draft or if the existing task has no execution cluster." })
             .option("task-id", { type: "number", describe: "Configure this existing MULTI_REALTIME task (e.g. one left unconfigured by a failed run) instead of creating one" })
             .option("description", { type: "string", describe: "Task description" }),
         async (argv) => {
           const format = argv.format
           const existingTask = argv["task-id"] != null
+          const vcName = argv.vc?.trim()
+          if (!existingTask && !vcName) {
+            error("INVALID_ARGUMENTS", "--vc is required for a new draft. Specify an INTEGRATION virtual cluster.", { format, exitCode: 2 })
+            return
+          }
           let fileId: number | undefined
           try {
             const sc = await ctx(argv)
+            if (existingTask) {
+              const id = await resolveTaskId(sc, String(argv["task-id"]), format ?? "json")
+              const detail = await getTaskDetail(sc, id)
+              const outer = isRecord(detail.data) ? detail.data : {}
+              const task = isRecord(outer.taskDetail) ? outer.taskDetail : outer
+              const fileType = Number(task.fileType ?? outer.fileType ?? 0)
+              if (fileType !== StudioFileType.MultipleRISync || task.nodeId) {
+                error("NOT_A_CDC_PIPELINE", `Task ${id} must be a standalone MULTI_REALTIME task (fileType 281).`, { format })
+                return
+              }
+              fileId = id
+            }
+
+            const schedule = fileId == null ? undefined : await existingMergeTaskConfig(sc, fileId)
+            const executionVc = vcName || schedule?.etlVcCode?.trim() || String(schedule?.etlVcId ?? "").trim()
+            if (!executionVc) {
+              error("INVALID_ARGUMENTS", `Task ${fileId} has no saved execution cluster. Supply --vc with an INTEGRATION virtual cluster and rerun with --task-id ${fileId}.`, { format, exitCode: 2 })
+              return
+            }
+            const vc = (await listVclusters(sc)).find((cluster) => cluster.name === executionVc || String(cluster.id) === executionVc)
+            if (!vc?.id || !String(vc.type).toUpperCase().includes("INTEGRATION")) {
+              error("INVALID_ARGUMENTS", `Virtual cluster '${executionVc}' is unavailable for CDC execution. Specify an INTEGRATION virtual cluster with --vc.`, { format, exitCode: 2 })
+              return
+            }
+
             const MYSQL_TYPES = new Set([5, 17, 18, 19, 39])
             const sourceDs = await resolveDatasource(sc, String(argv.source))
             if (!sourceDs.dsType || !MYSQL_TYPES.has(sourceDs.dsType)) {
@@ -1878,26 +1905,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               }
             }
 
-            const vcName = argv.vc as string | undefined
-            const vc = vcName === undefined ? undefined : (await listVclusters(sc)).find((cluster) =>
-              cluster.name === vcName || cluster.id === vcName)
-            if (vcName !== undefined && !vc?.id) {
-              error("INVALID_ARGUMENTS", `Virtual cluster '${vcName}' not found for --vc.`, { format, exitCode: 2 })
-              return
-            }
-
-            if (existingTask) {
-              const id = await resolveTaskId(sc, String(argv["task-id"]), format ?? "json")
-              const detail = await getTaskDetail(sc, id)
-              const outer = isRecord(detail.data) ? detail.data : {}
-              const task = isRecord(outer.taskDetail) ? outer.taskDetail : outer
-              const fileType = Number(task.fileType ?? outer.fileType ?? 0)
-              if (fileType !== StudioFileType.MultipleRISync || task.nodeId) {
-                error("NOT_A_CDC_PIPELINE", `Task ${id} must be a standalone MULTI_REALTIME task (fileType 281).`, { format })
-                return
-              }
-              fileId = id
-            } else {
+            if (fileId == null) {
               const folderRaw = (argv.folder as string).trim()
               const folderId = /^\d+$/.test(folderRaw)
                 ? parseInt(folderRaw, 10)
@@ -1930,9 +1938,20 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               tableExpression: { exact: s.tables },
             }))
             const check = await checkMergeRule(sc, { pipelineId, projectId: sc.projectId, virtualSchema: targetSchema, virtualTable: targetTable, pipelineRule: rules })
-            if (!check?.valid || !check.tableListStr || !check.tableSchemaStr) {
-              const retry = existingTask ? "" : ` Draft ${pipelineId} was created. Fix the rule and rerun with --task-id ${pipelineId}.`
-              error("MERGE_RULE_INVALID", `Merge rule check failed for ${targetSchema}.${targetTable}.${retry}`, {
+            const sourceKey = (id: number, db: string, table: string) => JSON.stringify([String(id), db, table])
+            const expected = new Map(sources.flatMap((source) => source.tables.map((table) => [
+              sourceKey(source.ds.id, source.db, table),
+              `${source.ds.name}:${source.db}.${table}`,
+            ] as const)))
+            const preview = Array.isArray(check.previewObjectVos) ? check.previewObjectVos : []
+            const matched = new Set(preview.map((source) => sourceKey(source?.sourceDatasourceId, source?.namespace, source?.dataObject)))
+            const missing = [...expected].flatMap(([key, label]) => matched.has(key) ? [] : [label])
+            const unexpected = [...matched].some((key) => !expected.has(key))
+            if (check.valid !== true || !check.tableListStr || !check.tableSchemaStr || missing.length || unexpected) {
+              const reason = check.valid !== true ? "" : missing.length
+                ? ` Missing source tables: ${missing.join(", ")}.`
+                : unexpected ? " Studio returned source tables outside the requested selection." : ""
+              error("MERGE_RULE_INVALID", `Merge rule check failed for ${targetSchema}.${targetTable}.${reason} Fix the rule and rerun with --task-id ${pipelineId}.`, {
                 format,
                 exitCode: 2,
                 extra: { task_id: pipelineId, check },
@@ -1940,21 +1959,24 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               return
             }
 
-            if (vc) {
-              const config = existingTask
-                ? await existingMergeTaskConfig(sc, pipelineId)
-                : {
-                  dataFileId: pipelineId,
-                  projectId: sc.projectId,
-                  updateBy: String(sc.userId),
-                  instanceName: sc.instanceName,
-                  activeStartTime: formatIsoStartOfDay(undefined),
-                  activeEndTime: "2099-01-01T00:00:00.000Z",
-                }
+            if (!schedule?.activeStartTime || !schedule.activeEndTime ||
+              schedule.etlVcCode !== vc.name || String(schedule.etlVcId) !== String(vc.id)) {
               // The content save attaches the mapping snapshot to the latest draft version.
-              await saveTaskConfig(sc, { ...config, etlVcCode: vc.name, etlVcId: vc.id })
+              await saveTaskConfig(sc, {
+                ...schedule,
+                dataFileId: pipelineId,
+                projectId: sc.projectId,
+                updateBy: String(sc.userId),
+                instanceName: sc.instanceName,
+                activeStartTime: schedule?.activeStartTime ?? formatIsoStartOfDay(undefined),
+                activeEndTime: schedule?.activeEndTime ?? "2099-01-01T00:00:00.000Z",
+                etlVcCode: vc.name,
+                etlVcId: vc.id,
+              })
             }
 
+            // Studio replaces all three parameter lists on a content save.
+            const draft = draftParameters((await getTaskDetail(sc, pipelineId)).data)
             const sessionUid = crypto.randomUUID()
             await startMergeRuleEdit(sc, pipelineId, sessionUid)
             await cacheMergeRule(sc, sessionUid, {
@@ -1964,8 +1986,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               tableListStr: check.tableListStr,
               tableSchemaStr: check.tableSchemaStr,
             })
-            // tableListStr looks like {0:{<dsId>:[{"name":"t1",...},...]}} (not strict JSON).
-            const matchedCount = (check.tableListStr.match(/"name":/g) ?? []).length
+            const matchedCount = matched.size
 
             const content = {
               templateKey: 1,
@@ -2007,6 +2028,9 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               projectId: sc.projectId,
               updateBy: String(sc.userId),
               instanceName: sc.instanceName,
+              paramValueList: draft.params,
+              inputParamValueList: getObjectList(draft.taskDetail.inputParamValueList ?? draft.detail.inputParamValueList),
+              outputParamValueList: getObjectList(draft.taskDetail.outputParamValueList ?? draft.detail.outputParamValueList),
             })
 
             logOperation("task create-merge-sync", { ok: true })
@@ -2025,9 +2049,9 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             })
           } catch (err) {
             if (fileId != null && !isHandledCliError(err)) {
-              error("TASK_ERROR", err instanceof Error ? err.message : String(err), {
+              const message = err instanceof Error ? err.message : String(err)
+              error("TASK_ERROR", `${message} To retry this draft, rerun with --task-id ${fileId}.`, {
                 format,
-                aiMessage: `Task ${fileId} exists but is not fully configured. Fix the cause, then re-run with --task-id ${fileId}.`,
                 extra: { task_id: fileId },
               })
             } else {
