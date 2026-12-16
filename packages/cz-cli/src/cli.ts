@@ -4,7 +4,7 @@ import { HandledCliError, defaultFormat, outputState, parseOutputArgs, renderErr
 import { withClickZettaProfileOption } from "./clickzetta-profile-option.js"
 import { suggestClosest } from "./suggest.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
-import { UsageError } from "./usage-error.js"
+import { UsageError, isParserError } from "./usage-error.js"
 import { isMissingTaskParamTypeValue, TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAM_TYPE_USAGE, TASK_PARAM_USAGE, TASK_PARAMS_FLAG, TASK_PARAMS_USAGE } from "./task-param-args.js"
 import type { CliArgs } from "./connection/config.js"
 
@@ -373,10 +373,8 @@ export function createCli(args: string[]) {
     .strict()
     .fail((msg, err, failYargs) => {
       if (isMissingTaskParamTypeValue(err)) err = new UsageError(TASK_PARAM_TYPE_USAGE)
-      // Our own validators (see the check() above) report through UsageError so
-      // they get the USAGE_ERROR envelope; anything else is a real exception and
-      // must keep propagating rather than being relabelled as bad usage.
-      if (err && !(err instanceof UsageError)) throw err
+      // Explicit validation failures and parser arity diagnostics use the usage envelope.
+      if (err && !(err instanceof UsageError) && !isParserError(err, msg)) throw err
       if (err instanceof UsageError) msg = err.message
       // Defensive net: a group built with raw `.demandCommand()` (no commandGroup
       // fail handler of its own, e.g. mcp / some agent.ts subtrees) bubbles its
@@ -390,7 +388,7 @@ export function createCli(args: string[]) {
         throw new SubcommandHelpShown()
       }
       // Yargs can quote stray parameter fragments in its diagnostics.
-      const redactParams = !err && (hasParams || hasParam || hasParamType)
+      const redactParams = !(err instanceof UsageError) && (hasParams || hasParam || hasParamType)
       if (redactParams) msg = hasParams ? TASK_PARAMS_USAGE : hasParam ? TASK_PARAM_USAGE : TASK_PARAM_TYPE_USAGE
       // A UsageError carries OUR message, already complete. Running it through the
       // scan below could append "Did you mean '--limit'?" to a message about a

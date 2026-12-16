@@ -41,10 +41,10 @@ const flags = [
   "105:ws.demo.v_gpt_shipments.order_id=101:ws.demo.v_gpt_orders.id@n:1",
 ]
 const applied = flags.map((_, index) => ({ index, status: "applied", joinId: 700 + index }))
-async function run(values = flags) {
+async function run(values = flags, args = values.flatMap((value) => ["--join", value])) {
   const child = Bun.spawn([
     process.execPath, "src/main.ts", "analytics-agent", "domain", "joins", "apply",
-    "--domain-id", "55", ...values.flatMap((value) => ["--join", value]), "--profile", "test",
+    "--domain-id", "55", ...args, "--profile", "test",
   ], {
     cwd: join(import.meta.dir, ".."), env: { ...process.env, CLICKZETTA_TEST_HOME: home },
     stdout: "pipe", stderr: "pipe",
@@ -57,7 +57,7 @@ async function run(values = flags) {
 
 describe("domain joins batch apply", () => {
   test("four repeated flags reach the server in order in one request", async () => {
-    const result = await run()
+    const result = await run(flags, ["--join", flags[0]!, `--join=${flags[1]}`, "--join", flags[2]!, `--join=${flags[3]}`])
     expect(result.code, result.stdout + result.stderr).toBe(0)
     expect(requests).toEqual([{
       path: "/open/api/v1/analytics-agent/domains/55/joins/apply",
@@ -76,7 +76,7 @@ describe("domain joins batch apply", () => {
 
   test.each([0, 1, 3])("invalid item at index %s stops the entire batch before HTTP", async (index) => {
     const result = await run(flags.map((value, i) => i === index ? "invalid" : value))
-    expect(result.code).not.toBe(0)
+    expect(result.code).toBe(2)
     expect(result.payload.error.code).toBe("USAGE_ERROR")
     expect(result.payload.error.message).toContain(`--join item ${index + 1}`)
     expect(requests).toHaveLength(0)
@@ -136,9 +136,46 @@ describe("domain joins batch apply", () => {
     expect(result.payload.ai_message).toContain("domain joins list")
   })
 
+  test.each([
+    { args: [], message: "Missing required argument: join" },
+    { args: ["--join="], message: "--join item 1" },
+    { args: ["--join", flags[0]!, "--join="], message: "--join item 2" },
+    { args: ["--join", flags[0]!, flags[1]!], message: "Unknown command:" },
+  ])("invalid join arity in $args stops before HTTP", async ({ args, message }) => {
+    const result = await run([], args)
+    expect(result.code, result.stdout + result.stderr).toBe(2)
+    expect(result.payload.error.code).toBe("USAGE_ERROR")
+    expect(result.payload.error.message).toContain(message)
+    expect(requests).toHaveLength(0)
+  })
+
+  test.each([
+    ["--join"],
+    ["--join", "--join", flags[0]!],
+    ["--join", flags[0]!, "--join"],
+    ["--join", flags[0]!, "--join", "--join", flags[1]!],
+  ].map((args) => ({ args })))("missing join value in $args stops before HTTP", async ({ args }) => {
+    response = { submittedCount: 0, results: [] }
+    const result = await run([], args)
+    expect(result.code, result.stdout + result.stderr).toBe(2)
+    expect(result.payload.error.code).toBe("USAGE_ERROR")
+    expect(result.payload.error.message).toContain("Not enough arguments following: join")
+    expect(requests).toHaveLength(0)
+  })
+
+  test.each([["rejected"], ["applied"], ["already_exists"], [], {}, null, false, 0].map((status) => ({ status })))(
+    "rejects non-string status $status",
+    async ({ status }) => {
+      response = { submittedCount: 0, results: flags.map((_, index) => ({ index, status })) }
+      const result = await run()
+      expect(result.code).toBe(1)
+      expect(result.payload.error.code).toBe("JOIN_APPLY_RESULT_MISMATCH")
+    },
+  )
+
   test("JSON input is rejected rather than silently losing items", async () => {
     const result = await run(['{"datasetId":101}', flags[3]!])
-    expect(result.code).not.toBe(0)
+    expect(result.code).toBe(2)
     expect(result.payload.error.message).toContain("--join item 1")
     expect(requests).toHaveLength(0)
   })
