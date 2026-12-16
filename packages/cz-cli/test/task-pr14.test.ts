@@ -418,6 +418,8 @@ describe("help texts", () => {
   test("task delete --help explains draft vs published procedure", () => {
     const out = help(["task", "delete", "--help"])
     expect(out).toMatch(/Draft|Published|undeploy/)
+    expect(out).toMatch(/task\s+undeploy/)
+    expect(out).toMatch(/task\s+cdc\s+offline/)
   })
 
   test("task list --help explains state codes", () => {

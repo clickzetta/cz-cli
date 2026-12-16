@@ -27,6 +27,8 @@ let draftVersion: number
 let workspaceParams: { paramKey: string; paramValue: string; sourceType?: number; encrypt?: number }[]
 let groupParams: string
 let taskGroupId: number | undefined
+let taskDetailOverrides: Record<string, unknown>
+let detailReadFails: boolean
 const temp = (name: string, value: unknown) => {
   const p = join(process.env.CLICKZETTA_TEST_HOME!, name)
   writeFileSync(p, JSON.stringify(value))
@@ -112,6 +114,8 @@ beforeEach(() => {
   workspaceParams = [{ paramKey: "ws_date", paramValue: "$[yyyyMMdd]", sourceType: 0, encrypt: 0 }]
   groupParams = JSON.stringify([{ paramKey: "g1", paramValue: "gv", ref: 1, taskRef: 1 }])
   taskGroupId = 55
+  taskDetailOverrides = {}
+  detailReadFails = false
   addition = {
     status: "DRY_RUN",
     baseRevision: "r1",
@@ -126,6 +130,7 @@ beforeEach(() => {
       const path = new URL(url).pathname
       requests.push({ path, body, session: headers.czclientsessionuid })
       const b = body as Record<string, unknown>
+      if (path === "/ide-admin/v1/dataFile/getDetail" && detailReadFails) return { code: 4001 }
       if (path === "/ide-admin/v1/dataFile/getDetail")
         return {
           code: 0,
@@ -144,6 +149,7 @@ beforeEach(() => {
             inputParamValueList: existingInputParams,
             outputParamValueList: existingOutputParams,
             groupId: taskGroupId,
+            ...taskDetailOverrides,
           },
         }
       if (path === "/ide-admin/v1/workspaceParams/list")
@@ -237,6 +243,11 @@ beforeEach(() => {
         return { code: 0, data: { list: ["orders"], total: 1 } }
       if (path === "/ide-admin/v1/ai/mcp/listFiles") return { code: 0, data: { list: [] } }
       if (path === "/ide-admin/v1/dataFile/addAndReturnId") return { code: 0, data: 123 }
+      if (path === "/ide-admin/v1/dataFile/deleteFile") return { code: 0, data: true }
+      if (path === "/ide-admin/v1/timelyTask/pipeline/offline") {
+        taskDetailOverrides = { fileFlowStatus: "20", deployStatus: "0", cdcTaskId: undefined }
+        return { code: 0, data: null }
+      }
       if (
         [
           "/ide-admin/v1/timelyTask/ruleContent/start/edit",
@@ -250,6 +261,63 @@ beforeEach(() => {
       throw new Error(`Unexpected test request: ${path}`)
     },
   })
+})
+
+test.each([
+  ["published", { fileFlowStatus: 110, deployStatus: 1 }],
+  ["modified after publication", { fileFlowStatus: 80, deployStatus: 3 }],
+  ["stopped with a deployment", { fileFlowStatus: 20, deployStatus: 3, cdcTaskId: undefined }],
+  ["registered with draft status", { fileFlowStatus: 20, deployStatus: 0 }],
+  ["submitting", { fileFlowStatus: 30, deployStatus: 0, cdcTaskId: undefined }],
+  ["unknown", { fileStatus: undefined, deployStatus: 0, cdcTaskId: undefined }],
+] as const)("task delete --yes rejects a CDC task in the %s state", async (_label, detail) => {
+  taskDetailOverrides = detail
+  const result = await execute("task delete 123 --yes")
+  expect(result.exitCode).not.toBe(0)
+  expect(output(result.output).error.code).toBe("CDC_TASK_NOT_OFFLINE")
+  expect(result.output).toContain("cz-cli task cdc offline 123")
+  expect(requests.map((request) => request.path)).toEqual(["/ide-admin/v1/dataFile/getDetail"])
+})
+
+test("task delete --yes sends no delete when Studio cannot read the task", async () => {
+  detailReadFails = true
+  const result = await execute("task delete 123 --yes")
+  expect(result.exitCode).not.toBe(0)
+  expect(requests.map((request) => request.path)).toEqual(["/ide-admin/v1/dataFile/getDetail"])
+})
+
+test("task delete --yes rejects conflicting task types without deleting the task", async () => {
+  taskDetailOverrides = { taskDetail: { fileType: 4 }, fileType: 281 }
+  const result = await execute("task delete 123 --yes")
+  expect(result.exitCode).not.toBe(0)
+  expect(output(result.output).error.code).toBe("INVALID_RESPONSE")
+  expect(requests.map((request) => request.path)).toEqual(["/ide-admin/v1/dataFile/getDetail"])
+})
+
+test("task delete --yes allows deletion of a new CDC draft", async () => {
+  taskDetailOverrides = { fileFlowStatus: 10, deployStatus: 0, cdcTaskId: undefined }
+  const result = await execute("task delete 123 --yes")
+  expect(result.exitCode).toBe(0)
+  expect(requests.map((request) => request.path)).toEqual([
+    "/ide-admin/v1/dataFile/getDetail",
+    "/ide-admin/v1/dataFile/deleteFile",
+  ])
+})
+
+test("task delete -y requires a separate CDC offline operation", async () => {
+  taskDetailOverrides = { fileFlowStatus: 110, deployStatus: 1 }
+  const rejected = await execute("task delete 123 -y")
+  expect(rejected.exitCode).not.toBe(0)
+  expect(output(rejected.output).error.code).toBe("CDC_TASK_NOT_OFFLINE")
+  expect((await execute("task cdc offline 123")).exitCode).toBe(0)
+  expect((await execute("task delete 123 -y")).exitCode).toBe(0)
+  expect(requests.map((request) => request.path)).toEqual([
+    "/ide-admin/v1/dataFile/getDetail",
+    "/ide-admin/v1/dataFile/getDetail",
+    "/ide-admin/v1/timelyTask/pipeline/offline",
+    "/ide-admin/v1/dataFile/getDetail",
+    "/ide-admin/v1/dataFile/deleteFile",
+  ])
 })
 
 test("merge dry-run performs real preview and never persists content/config/slots", async () => {

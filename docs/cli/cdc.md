@@ -20,6 +20,11 @@ Single-table Kafka streaming retains `task create-stream-sync`.
 | `table list`, `table start/stop/resync/pause/recover`  | Inspect/control selected pipeline table IDs                                                     |
 | `offline`                                              | Take the pipeline offline to draft                                                              |
 
+Use `cz-cli task delete <task>` to delete a new draft or an offline pipeline.
+For a published pipeline, complete `cz-cli task cdc offline <task>` before
+deleting. Stopping the process retains the deployment. `-y` (`--yes`) skips the
+confirmation prompt and still requires an offline task.
+
 The old `task create-realtime-sync` and `task save-realtime-sync` commands were
 removed without compatibility aliases. `merge objects` was not introduced;
 use `merge save --dry-run`. The former flat `cdc tables` and `*-table` commands
