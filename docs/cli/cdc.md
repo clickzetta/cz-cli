@@ -83,6 +83,12 @@ MySQL-family source tables into one Lakehouse target. Use `--source`,
 `--extra-source <datasource>:<database>:<t1,t2>` for additional datasources.
 Set the destination with `--target-schema` and `--target-table`.
 
+The default is direct write (V3). Pass `--merge-into` to use periodic
+`MERGE INTO` writes (V4). In V4, `--merge-vc` selects the cluster that runs the
+merge statements and defaults to `DEFAULT`. `--merge-interval` sets the interval
+in minutes and defaults to `5`. See [PR #130](https://github.com/clickzetta/cz-cli/pull/130)
+(merged 2026-12-16).
+
 Supply an INTEGRATION cluster name or ID with `--vc` when creating a draft
 or configuring one without a saved execution cluster. With `--task-id`,
 the command can reuse a valid saved cluster. The task must belong to the active
