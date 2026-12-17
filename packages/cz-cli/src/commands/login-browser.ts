@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, type SpawnOptions } from "node:child_process"
 
 import * as p from "@clack/prompts"
 import * as client from "openid-client"
@@ -24,20 +24,21 @@ function randomState(): string {
     .join("")
 }
 
-/**
- * Best-effort cross-platform system browser opener (design Addendum 2, step 4).
- * darwin → `open`, win32 → `start ""`, else `xdg-open`. Failures are swallowed:
- * the authorize URL is already printed to the terminal so the user can open it
- * manually while the loopback listener keeps waiting (requirement 10.5).
- */
+export function oauthBrowserCommand(platform: NodeJS.Platform, url: string) {
+  const isWindows = platform === "win32"
+  return {
+    // cmd.exe treats the ampersands in an OAuth query as command separators.
+    command: platform === "darwin" ? "open" : isWindows ? "rundll32.exe" : "xdg-open",
+    args: isWindows ? ["url.dll,FileProtocolHandler", url] : [url],
+    options: { stdio: "ignore", detached: true, shell: false } satisfies SpawnOptions,
+  }
+}
+
+/** Best-effort launch. The terminal already shows the URL for manual sign-in. */
 function openSystemBrowser(url: string): void {
-  const isWindows = process.platform === "win32"
-  const command = process.platform === "darwin" ? "open" : isWindows ? "start" : "xdg-open"
-  // Windows `start` is a shell builtin and treats the first quoted arg as the
-  // window title, hence the leading empty string.
-  const args = isWindows ? ["", url] : [url]
+  const opener = oauthBrowserCommand(process.platform, url)
   try {
-    const child = spawn(command, args, { stdio: "ignore", detached: true, shell: isWindows })
+    const child = spawn(opener.command, opener.args, opener.options)
     child.on("error", () => {})
     child.unref()
   } catch {
