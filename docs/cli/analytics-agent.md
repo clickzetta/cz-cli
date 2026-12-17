@@ -18,6 +18,20 @@
 - `dataset` 为 `table` 别名；新增 `list`、`detail`，详情支持 `--dataset-id` 或 `--table-name`。`update` 支持二者择一，仍必须显式传 `--domain-id` 并校验所属域。原有按 ID 操作保持兼容。
 - 验证入口为 [表名解析回归](../../packages/cz-cli/test/analytics-agent-table-resolution.test.ts)，通过本地 HTTP 服务检查真实 CLI 请求和写入前的歧义拦截。
 
+## Refreshing dataset fields
+
+`dataset refresh --dataset-id <id>` sends `{datasetId, force}` to
+`POST /open/api/v1/analytics-agent/datasets/refresh` using the selected profile.
+It refreshes an existing Lakehouse dataset. The optional `--force` flag
+invalidates the index timestamp after sync. The backend rejects conflicting
+manual view edits even when this flag is set.
+
+Success includes the detected columns and the sync and index statuses.
+`SUBMITTED` means the asynchronous index task has been queued. On HTTP
+failure, the CLI retains the backend error code, message, request ID and
+stage statuses when available. `UNKNOWN` means the final state could not
+be verified.
+
 ## 问答会话
 
 - 同一 session 的问答由调用方串行提交，前一个问题完成后再发下一个。命令帮助和结果提示该后端约束，不能把提示当成客户端并发锁。
