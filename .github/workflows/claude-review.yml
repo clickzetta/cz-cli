@@ -15,26 +15,89 @@ on:
         description: Model override for a dry run
         required: false
         type: string
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_run:
+    workflows: [Codex Review Signal]
+    types: [completed]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
+  resolve:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+      head: ${{ steps.pr.outputs.head }}
+      base: ${{ steps.pr.outputs.base }}
+    steps:
+      - name: Resolve eligible PR from GitHub metadata
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_NUMBER: ${{ inputs.pull_request }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFile } from 'node:child_process';
+          import { appendFile, readFile } from 'node:fs/promises';
+          import { promisify } from 'node:util';
+          const event = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const repository = process.env.GITHUB_REPOSITORY;
+          const manual = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch';
+          const run = event.workflow_run;
+          const associated = run?.pull_requests?.[0];
+          const repoID = event.repository.id;
+          const gh = promisify(execFile);
+          const api = async (path) => JSON.parse((await gh('gh', ['api', `repos/${repository}/${path}`])).stdout);
+          if (!manual && (run?.path?.split('@')[0] !== '.github/workflows/codex-review-signal.yml' ||
+              run.head_repository?.id !== repoID || run.pull_requests?.length !== 1 ||
+              associated?.head?.repo?.id !== repoID || associated.base?.repo?.id !== repoID ||
+              associated.head.sha !== run.head_sha)) {
+            console.log('Skipping signal without a unique same-repository PR at the run head');
+            process.exit(0);
+          }
+          const number = manual ? process.env.MANUAL_NUMBER : String(associated.number);
+          if (!/^[1-9]\d*$/.test(number)) throw new Error('Invalid PR number');
+          const pr = await api(`pulls/${number}`);
+          if (pr.head.repo?.full_name !== repository || pr.base.repo?.full_name !== repository || pr.draft !== false ||
+              (process.env.DRY_RUN !== 'true' && pr.state !== 'open') ||
+              (!manual && (pr.head.sha !== run.head_sha || pr.base.sha !== associated.base.sha || pr.base.ref !== associated.base.ref))) {
+            console.log('Skipping stale or ineligible PR');
+            process.exit(0);
+          }
+          if (!manual) {
+            if (!Number.isSafeInteger(run.id) || !Number.isSafeInteger(run.run_attempt)) throw new Error('Invalid signal run');
+            const attempt = await api(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`);
+            if (!attempt.jobs.some((job) => job.name === 'signal' && job.conclusion === 'success')) {
+              console.log('Skipping run without a successful signal job');
+              process.exit(0);
+            }
+          }
+          if (!/^[a-f0-9]{40}$/.test(pr.head.sha) || !/^[a-f0-9]{40}$/.test(pr.base.sha))
+            throw new Error('Invalid immutable PR commits');
+          await appendFile(process.env.GITHUB_OUTPUT, `number=${number}\nhead=${pr.head.sha}\nbase=${pr.base.sha}\n`);
+          NODE
+
   review:
-    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false && (github.event.action != 'edited' || github.event.changes.base))
+    needs: resolve
+    if: needs.resolve.outputs.number != ''
     concurrency:
-      group: codex-review-${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run && format('dry-run-{0}', github.run_id)) || github.event.pull_request.number || inputs.pull_request }}
-      cancel-in-progress: true
+      group: codex-review-${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run && format('dry-run-{0}', github.run_id)) || format('{0}-{1}-{2}', needs.resolve.outputs.number, needs.resolve.outputs.head, needs.resolve.outputs.base) }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: write
     steps:
-      # Execute the trusted workflow revision from main (github.sha), never scripts from the proposed head
-      # or an outdated pre-merge PR base SHA that lacks exports expected by this workflow file.
+      # Use the same default-branch revision as the workflow and local action.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.sha }}
@@ -44,49 +107,41 @@ jobs:
       - name: Install review classifier dependencies
         working-directory: .github/scripts
         run: bun install --frozen-lockfile --production --ignore-scripts
-      - name: Resolve PR identity and classify full diff
-        id: identity
+      - name: Classify full immutable PR diff
+        id: classify
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REVIEW_NUMBER: ${{ github.event.pull_request.number || inputs.pull_request }}
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
-          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          REVIEW_HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          REVIEW_BASE_SHA: ${{ needs.resolve.outputs.base }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           bun -e '
             import { hasReviewablePaths, loadDiffMdxSources } from "./.github/scripts/ai-review.ts";
-            const number = process.env.REVIEW_NUMBER;
-            if (!/^[1-9]\d*$/.test(number)) throw new Error("Invalid PR number");
-            const child = Bun.spawn(["gh", "api", `repos/${process.env.GITHUB_REPOSITORY}/pulls/${number}`]);
-            const pr = await new Response(child.stdout).json();
-            if (await child.exited !== 0 || pr.head.repo?.full_name !== process.env.GITHUB_REPOSITORY || pr.draft ||
-                (process.env.DRY_RUN !== "true" && pr.state !== "open") ||
-                (process.env.EXPECTED_HEAD && pr.head.sha !== process.env.EXPECTED_HEAD) ||
-                (process.env.EXPECTED_BASE && pr.base.sha !== process.env.EXPECTED_BASE)) throw new Error("PR identity changed or is ineligible");
-            const fetchProc = Bun.spawn(["git", "fetch", "--no-tags", "origin", pr.head.sha, pr.base.sha]);
+            const head = process.env.REVIEW_HEAD_SHA;
+            const base = process.env.REVIEW_BASE_SHA;
+            const fetchProc = Bun.spawn(["git", "fetch", "--no-tags", "origin", head, base]);
             if (await fetchProc.exited !== 0) throw new Error("Failed to fetch immutable PR commits");
-            const diffProc = Bun.spawn(["git", "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", `${pr.base.sha}...${pr.head.sha}`]);
+            const diffProc = Bun.spawn(["git", "diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", `${base}...${head}`]);
             const diff = await new Response(diffProc.stdout).text();
             if (await diffProc.exited !== 0) throw new Error("Failed to compute full PR diff");
-            const mdxSources = await loadDiffMdxSources(diff, pr.base.sha, pr.head.sha);
+            const mdxSources = await loadDiffMdxSources(diff, base, head);
             const skipDocsOnly = process.env.DRY_RUN !== "true" && !hasReviewablePaths(diff, mdxSources);
             const file = Bun.file(process.env.GITHUB_OUTPUT);
-            await Bun.write(file, await file.text() + `head=${pr.head.sha}\nbase=${pr.base.sha}\nskip_docs_only=${skipDocsOnly}\n`);
+            await Bun.write(file, await file.text() + `skip_docs_only=${skipDocsOnly}\n`);
           '
       - name: Install pinned Codex CLI
-        if: steps.identity.outputs.skip_docs_only != 'true'
+        if: steps.classify.outputs.skip_docs_only == 'false'
         run: npm install --global @openai/codex@0.167.1
       # Match Codex Action's default privilege reduction on an ephemeral runner.
       - name: Remove passwordless privilege escalation
-        if: steps.identity.outputs.skip_docs_only != 'true'
+        if: steps.classify.outputs.skip_docs_only == 'false'
         run: sudo rm -f /etc/sudoers.d/runner /usr/bin/sudo /bin/sudo
       - name: Review immutable head and publish validated inline findings
-        if: steps.identity.outputs.skip_docs_only != 'true'
+        if: steps.classify.outputs.skip_docs_only == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REVIEW_PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull_request }}
-          REVIEW_HEAD_SHA: ${{ steps.identity.outputs.head }}
-          REVIEW_BASE_SHA: ${{ steps.identity.outputs.base }}
+          REVIEW_PR_NUMBER: ${{ needs.resolve.outputs.number }}
+          REVIEW_HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          REVIEW_BASE_SHA: ${{ needs.resolve.outputs.base }}
           CODEX_REVIEW_API_KEY: ${{ secrets.CODEX_REVIEW_API_KEY }}
           CODEX_REVIEW_BASE_URL: ${{ secrets.CODEX_REVIEW_BASE_URL }}
           CODEX_REVIEW_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

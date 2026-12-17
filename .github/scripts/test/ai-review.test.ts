@@ -87,7 +87,11 @@ test("AI review runner withholds GitHub credentials, validates output and dedupl
       gh: `const args=process.argv.slice(2); const file=${JSON.stringify(posted)};
 if(args.includes('POST')) { await Bun.write(file,await Bun.file(args.at(-1)).text()); console.log('{}'); }
 else if(args.at(-1).endsWith('/reviews')) console.log(JSON.stringify([await Bun.file(file).exists()?[{body:JSON.parse(await Bun.file(file).text()).body,user:{login:'github-actions[bot]'}}]:[]]));
-else console.log(JSON.stringify({head:{sha:${JSON.stringify(head)}},base:{sha:process.env.RUNNER_TEMP.endsWith('/stale-base')?'0'.repeat(40):${JSON.stringify(base)}},state:'open'}));`,
+else console.log(JSON.stringify({
+  head:{sha:${JSON.stringify(head)},repo:{full_name:'example/repo'}},
+  base:{sha:process.env.RUNNER_TEMP.endsWith('/stale-base')?'0'.repeat(40):${JSON.stringify(base)},repo:{full_name:'example/repo'}},
+  state:'open',draft:process.env.RUNNER_TEMP.endsWith('/draft'),
+}));`,
       "codex-fixture": `if(process.env.GH_TOKEN || process.env.GITHUB_TOKEN || process.env.CODEX_REVIEW_API_KEY) process.exit(20);
 const args=process.argv.slice(2); await Bun.stdin.text();
 if(args.includes('--sandbox') || !args.includes('--strict-config') || !args.includes('--ignore-rules') || !args.includes('default_permissions="review"')) process.exit(21);
@@ -135,7 +139,8 @@ console.log(JSON.stringify({type:'turn.completed'}));`,
     }
     expect((await execute(false, "escaped", 1)).rejected).toBe(true)
     expect(await Bun.file(posted).exists()).toBe(false)
-    expect((await execute(false, "stale-base", 1)).rejected).toBe(true)
+    expect(await execute(false, "stale-base")).toEqual({ skipped: "stale-or-ineligible", head })
+    expect(await execute(false, "draft")).toEqual({ skipped: "stale-or-ineligible", head })
     expect(await Bun.file(posted).exists()).toBe(false)
     expect((await execute(true, "dry")).dryRun).toBe(true)
     expect(await Bun.file(posted).exists()).toBe(false)
@@ -654,12 +659,14 @@ test("root Markdown with spaces skips review while AGENTS.md and CLAUDE.md trigg
   expect(hasReviewablePaths(spacedRootDoc + opencodeToolDiff)).toBe(true)
 
   const workflow = await Bun.file(new URL("../../workflows/claude-review.yml", import.meta.url)).text()
+  expect(workflow).not.toContain("pull_request_target")
+  expect(workflow).not.toContain("\n  pull_request:\n")
   expect(workflow).not.toContain("\n    paths:")
   expect(workflow).not.toContain("\n    paths-ignore:")
   expect(workflow).toContain("ref: ${{ github.sha }}")
   expect(workflow.indexOf("hasReviewablePaths")).toBeGreaterThan(0)
   expect(workflow.indexOf("hasReviewablePaths")).toBeLessThan(workflow.indexOf("Install pinned Codex CLI"))
-  expect(workflow).toContain("if: steps.identity.outputs.skip_docs_only != 'true'")
+  expect(workflow).toContain("if: steps.classify.outputs.skip_docs_only == 'false'")
 })
 
 test("rename detection matches GitHub PR diff paths for pure and edited renames", async () => {
