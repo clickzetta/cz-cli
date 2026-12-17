@@ -6,6 +6,7 @@
 
 - `cz-cli login` uses browser OAuth by default; `cz-cli auth login <name>` creates or refreshes a named session. Explicit credentials and password logins reuse the configuration flow, while PATs act directly as connection credentials.
 - The browser flow uses PKCE S256 and a single-use `state`, listening on a dynamic loopback port. The OAuth client is `official-cli` with scope `profile offline_access`, and identity metadata is fetched from userinfo.
+- Both OAuth login commands print the full authorization URL for manual sign-in and attempt to open the default browser. On Windows, the CLI passes the entire URL as one argument to `rundll32.exe url.dll,FileProtocolHandler` without a shell, preserving the query parameters.
 - SDK OAuth token and userinfo requests target `/clickzetta-hornhub/oauth2/`. Plain PAT and password logins do not attach `oauthLoginParam` by default; the SDK only attaches it when OAuth upgrade is explicitly requested.
 - `[oauth.<name>]` in `profiles.toml` stores the shared session credential, and multiple profiles reference it via `oauth = "<name>"`. Connection instances belong to individual profiles rather than the shared token section.
 - Expired or 401-rejected tokens prefer refresh-token rotation and persist the rotated successor; refresh requests always target the token's recorded `issuer` rather than switching to the profile's regional `service`.
@@ -22,7 +23,7 @@
 
 ## Implementation and Verification Entrypoints
 
-- [CLI login](../../packages/cz-cli/src/commands/login.ts), [browser OAuth](../../packages/cz-cli/src/commands/login-browser.ts), [session commands](../../packages/cz-cli/src/commands/auth.ts).
+- [CLI login](../../packages/cz-cli/src/commands/login.ts), [browser OAuth](../../packages/cz-cli/src/commands/login-browser.ts), [session commands](../../packages/cz-cli/src/commands/auth.ts), [browser OAuth tests](../../packages/cz-cli/test/login-browser.test.ts).
 - [Shared profile store](../../packages/cz-cli/src/connection/profile-store.ts), [cross-process file lock](../../packages/cz-cli/src/connection/file-lock.ts), [credential selection](../../packages/cz-cli/src/connection/config.ts), [SDK token refresh](../../packages/clickzetta-sdk/src/auth/token.ts).
 - [OAuth constants](../../packages/clickzetta-sdk/src/auth/oauth-constants.ts), [PKCE parameter tests](../../packages/clickzetta-sdk/test/oauth-login-param.test.ts), [login opt-in tests](../../packages/clickzetta-sdk/test/login-oauth.test.ts).
 - [Multi-process refresh & lock tests](../../packages/cz-cli/test/oauth-file-refresh.test.ts), [auth status/override tests](../../packages/cz-cli/test/auth-profile-override.test.ts), [auth list format tests](../../packages/cz-cli/test/auth-list-format.test.ts), [shared session hygiene](../../packages/cz-cli/test/oauth-section-hygiene.test.ts), [SDK refresh tests](../../packages/clickzetta-sdk/test/token-refresh.test.ts), [token isolation tests](../../packages/clickzetta-sdk/test/token-isolation.test.ts).
