@@ -98,6 +98,18 @@ the dataset's datasource; ambiguity requires an explicit selection. Operations
 without a table name do not perform this lookup. SQL expressions and join
 definitions are not rewritten.
 
+Use `dataset refresh` to sync added columns from a Lakehouse source table into
+its registered dataset and managed view.
+
+```bash
+cz-cli analytics-agent dataset refresh --dataset-id 195
+```
+
+`--force` invalidates the index timestamp after a successful sync. Manual edits
+to the view are protected, and the backend reports a conflict if the actual and
+registered definitions differ. On failure, check the returned request ID and
+the metadata, view, index, and recovery statuses to see what changed.
+
 Resource definitions can be managed independently of analysis domains:
 
 ```bash

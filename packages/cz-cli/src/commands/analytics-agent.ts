@@ -60,6 +60,7 @@ const ROUTES = {
   tableSemanticsProp: { method: "POST", path: (argv: Record<string, unknown>) => `/open/api/v1/analytics-agent/datasets/${encodePath(argv["dataset-id"])}/semantics/${encodePath(argv["attr-id"])}/prop` },
   datasetDetail: { method: "GET", path: "/open/api/v1/analytics-agent/datasets/detail" },
   datasetList: { method: "POST", path: "/open/api/v1/analytics-agent/datasets/list" },
+  datasetRefresh: { method: "POST", path: "/open/api/v1/analytics-agent/datasets/refresh", structuredHttpErrors: true },
   datasetUpdate: { method: "POST", path: "/open/api/v1/analytics-agent/datasets/update" },
   columnVirtualCompile: { method: "POST", path: (argv: Record<string, unknown>) => `/open/api/v1/analytics-agent/datasets/${encodePath(argv["dataset-id"])}/virtual-columns/compile` },
   columnVirtualSet: { method: "POST", path: (argv: Record<string, unknown>) => `/open/api/v1/analytics-agent/datasets/${encodePath(argv["dataset-id"])}/virtual-columns` },
@@ -95,6 +96,7 @@ type AnalyticsRoute = {
   path: string | ((argv: Record<string, unknown>) => string)
   tenantIdQuery?: boolean
   openSessionAuth?: boolean
+  structuredHttpErrors?: boolean
 }
 
 interface AnalyticsRequestInfo {
@@ -110,6 +112,7 @@ class AnalyticsHttpError extends Error {
   constructor(
     message: string,
     readonly request: AnalyticsRequestInfo,
+    readonly businessError?: { code: string; data?: Record<string, unknown> },
   ) {
     super(message)
   }
@@ -1144,6 +1147,22 @@ async function requestAnalytics(
     }
     if (!response.ok) {
       const detail = refreshError instanceof Error ? refreshError.message : refreshError ? String(refreshError) : undefined
+      if (route.structuredHttpErrors) {
+        const payload = parseLooseJsonValue(text)
+        const businessError = extractBusinessError(payload)
+        if (businessError) {
+          const data = (payload as Record<string, unknown>).data
+          const result = data && typeof data === "object" && !Array.isArray(data)
+            ? data as Record<string, unknown>
+            : undefined
+          const requestId = typeof result?.requestId === "string" ? result.requestId : responseRequestId(text)
+          throw new AnalyticsHttpError(
+            `HTTP ${response.status}: ${businessError.message}${detail ? `\nToken refresh also failed: ${detail}` : ""}`,
+            requestInfo(url, route, argv, studio.tenantId, response.status, requestId),
+            { code: businessError.code, data: result },
+          )
+        }
+      }
       throw new AnalyticsHttpError(
         `HTTP ${response.status}: ${text.slice(0, 500)}${detail ? `\nToken refresh also failed: ${detail}` : ""}`,
         requestInfo(url, route, argv, studio.tenantId, response.status, responseRequestId(text)),
@@ -1206,9 +1225,8 @@ function extractPageInfo(payload: unknown): PageInfo | undefined {
 }
 
 /**
- * Analytics Agent backend always returns HTTP 200, using `success: false`
- * inside the envelope to signal business errors. Detect that here so callers
- * can route to the error path instead of the success path.
+ * Analytics Agent can use `success: false` inside an envelope to signal
+ * business errors, including with HTTP 200.
  *
  * The response can be either:
  *   - `{data: {code, message, success: false, ...}}` (domain/datasource APIs)
@@ -1945,6 +1963,21 @@ async function executeAnalyticsCommand(
   } catch (err) {
     logOperation(name, { ok: false, timeMs: Date.now() - t0 })
     if (isHandledCliError(err)) return
+    if (err instanceof AnalyticsHttpError && err.businessError) {
+      const data = err.businessError.data
+      const summary = Object.entries({
+        requestId: err.request.requestId,
+        metadataStatus: data?.metadataStatus,
+        viewStatus: data?.viewStatus,
+        indexStatus: data?.indexStatus,
+        recoveryStatus: data?.recoveryStatus,
+      }).flatMap(([key, value]) => typeof value === "string" ? [`${key}=${value}`] : []).join(", ")
+      error(err.businessError.code, summary ? `${err.message} (${summary})` : err.message, {
+        format,
+        extra: { request: err.request, ...(data ? { data } : {}) },
+      })
+      return
+    }
     error(err instanceof AnalyticsBusinessError ? err.code : "ANALYTICS_AGENT_ERROR", err instanceof Error ? err.message : String(err), {
       format,
       ...(err instanceof AnalyticsHttpError ? { extra: { request: err.request } } : {}),
@@ -2956,6 +2989,21 @@ export function registerAnalyticsAgentCommand(cli: Argv<GlobalArgs>): void {
               tableName: argv["table-name"],
               datasourceId: argv["datasource-id"],
               domainIds,
+            })
+          },
+        )
+        table.command(
+          "refresh",
+          "Refresh source columns and the managed view of a registered Lakehouse dataset",
+          (y) => y
+            .option("dataset-id", { type: "number", demandOption: true, describe: "Registered dataset ID" })
+            .option("force", { type: "boolean", default: false, describe: "Invalidate the index timestamp for reindexing after sync. Manual view edits are still protected." }),
+          async (argv) => {
+            const format = typeof argv.format === "string" ? argv.format : "json"
+            const datasetId = positiveIntegerValue(argv["dataset-id"], "--dataset-id", format)
+            await executeAnalyticsCommand("analytics-agent dataset refresh", argv as Record<string, unknown>, ROUTES.datasetRefresh, {
+              datasetId,
+              force: argv.force,
             })
           },
         )
