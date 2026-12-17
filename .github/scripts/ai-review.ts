@@ -869,9 +869,9 @@ export async function runReview() {
   )
   const prompt = [
     `Review ${repository} PR #${number} at immutable head ${head}, against base ${base}.`,
-    `Reviewed source: ${source}. Trusted review instructions and context are from ${root}, the base revision.`,
+    `Reviewed source: ${source}. Trusted review instructions and context are from the default-branch checkout at ${root}.`,
     (await Bun.file(path.join(root, ".github/codex-review-prompt.md")).text()).replaceAll("TRUSTED_ROOT", root),
-    "Trusted base context:",
+    "Trusted review context:",
     await Bun.file(path.join(root, ".github/claude-review-context.md")).text(),
     `Read ${path.join(root, "packages/cz-cli/UPSTREAM-PATCHES.md")} for the trusted patch ledger.`,
     `Inspect the diff using git diff --find-renames ${base}...${head} and read full surrounding files; do not execute source. For renamed files with edits, use the destination (b/) path for both RIGHT and LEFT inline findings; pure renames have no inline diff hunks, so cover them in summary.`,
@@ -893,9 +893,6 @@ export async function runReview() {
   if (secrets.some((secret) => publication.some((value) => value.includes(secret))))
     throw new Error("Review contains private configuration; refusing to publish")
   if (process.env.CODEX_REVIEW_DRY_RUN === "true") return { dryRun: true, head, findings: review.findings.length }
-  const current = JSON.parse(await command(["gh", "api", `repos/${repository}/pulls/${number}`]))
-  if (current.head.sha !== head || current.base.sha !== base || current.state !== "open")
-    throw new Error("PR head/base/state changed; refusing a stale review")
   const marker = `<!-- codex-review:${base}:${head} -->`
   const prior = JSON.parse(
     await command(["gh", "api", "--paginate", "--slurp", `repos/${repository}/pulls/${number}/reviews`]),
@@ -919,6 +916,16 @@ export async function runReview() {
       comments: review.findings,
     }),
   )
+  const current = JSON.parse(await command(["gh", "api", `repos/${repository}/pulls/${number}`]))
+  if (
+    current.head.sha !== head ||
+    current.base.sha !== base ||
+    current.head.repo?.full_name !== repository ||
+    current.base.repo?.full_name !== repository ||
+    current.state !== "open" ||
+    current.draft !== false
+  )
+    return { skipped: "stale-or-ineligible", head }
   // A timeout may have delivered the review. Do not automatically retry this write.
   await command(["gh", "api", "--method", "POST", `repos/${repository}/pulls/${number}/reviews`, "--input", file])
   return { head, findings: review.findings.length }
