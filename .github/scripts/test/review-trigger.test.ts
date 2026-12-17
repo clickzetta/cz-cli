@@ -5,13 +5,18 @@ import path from "node:path"
 import { load } from "js-yaml"
 
 test("only the default-branch reviewer consumes the credential-free PR signal", async () => {
-  const signal = load(await Bun.file(new URL("../../workflows/codex-review-signal.yml", import.meta.url)).text())
+  const signal = load(await Bun.file(new URL("../../workflows/codex-review-signal.yml", import.meta.url)).text()) as {
+    permissions: unknown
+    jobs: { signal: Record<string, unknown> }
+  }
   expect(signal).toMatchObject({
     name: "Codex Review Signal",
     on: { pull_request: { types: ["opened", "synchronize", "reopened", "ready_for_review", "edited"] } },
-    permissions: {},
-    jobs: { signal: { steps: [{ run: "true" }] } },
   })
+  expect(signal.permissions).toStrictEqual({})
+  expect(signal.jobs.signal).not.toHaveProperty("permissions")
+  expect(signal.jobs.signal).not.toHaveProperty("environment")
+  expect(signal.jobs.signal.steps).toStrictEqual([{ run: "true" }])
   const workflow = load(await Bun.file(new URL("../../workflows/claude-review.yml", import.meta.url)).text()) as {
     jobs: { resolve: { if: string; steps: { run: string }[] } }
   }
