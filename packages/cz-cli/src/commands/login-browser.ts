@@ -1,4 +1,4 @@
-import { spawn, type SpawnOptions } from "node:child_process"
+import { spawn } from "node:child_process"
 
 import * as p from "@clack/prompts"
 import * as client from "openid-client"
@@ -11,6 +11,7 @@ import {
   type AuthToken,
 } from "@clickzetta/sdk"
 
+import { browserOpenCommandForPlatform } from "../util/browser.js"
 import { oauthBodyError, toInterfaceError } from "./oauth-error.js"
 
 /**
@@ -24,21 +25,11 @@ function randomState(): string {
     .join("")
 }
 
-export function oauthBrowserCommand(platform: NodeJS.Platform, url: string) {
-  const isWindows = platform === "win32"
-  return {
-    // cmd.exe treats the ampersands in an OAuth query as command separators.
-    command: platform === "darwin" ? "open" : isWindows ? "rundll32.exe" : "xdg-open",
-    args: isWindows ? ["url.dll,FileProtocolHandler", url] : [url],
-    options: { stdio: "ignore", detached: true, shell: false } satisfies SpawnOptions,
-  }
-}
-
 /** Best-effort launch. The terminal already shows the URL for manual sign-in. */
 function openSystemBrowser(url: string): void {
-  const opener = oauthBrowserCommand(process.platform, url)
+  const opener = browserOpenCommandForPlatform(process.platform, url)
   try {
-    const child = spawn(opener.command, opener.args, opener.options)
+    const child = spawn(opener.command, opener.args, { ...opener.options, stdio: "ignore", detached: true })
     child.on("error", () => {})
     child.unref()
   } catch {

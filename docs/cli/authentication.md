@@ -6,7 +6,8 @@
 
 - `cz-cli login` uses browser OAuth by default; `cz-cli auth login <name>` creates or refreshes a named session. Explicit credentials and password logins reuse the configuration flow, while PATs act directly as connection credentials.
 - The browser flow uses PKCE S256 and a single-use `state`, listening on a dynamic loopback port. The OAuth client is `official-cli` with scope `profile offline_access`, and identity metadata is fetched from userinfo.
-- Both OAuth login commands print the full authorization URL for manual sign-in and attempt to open the default browser. On Windows, the CLI passes the entire URL as one argument to `rundll32.exe url.dll,FileProtocolHandler` without a shell, preserving the query parameters.
+- Both OAuth login commands print the full authorization URL for manual sign-in and attempt to open the default browser.
+- OAuth, interactive setup, `profile login-url --open`, and the TUI billing notice share the same browser launcher. It passes the full URL as one argument without starting a shell. It uses `rundll32.exe url.dll,FileProtocolHandler` on Windows, `open` on macOS, and `xdg-open` on Linux. [Browser launcher](../../packages/cz-cli/src/util/browser.ts)
 - SDK OAuth token and userinfo requests target `/clickzetta-hornhub/oauth2/`. Plain PAT and password logins do not attach `oauthLoginParam` by default; the SDK only attaches it when OAuth upgrade is explicitly requested.
 - `[oauth.<name>]` in `profiles.toml` stores the shared session credential, and multiple profiles reference it via `oauth = "<name>"`. Connection instances belong to individual profiles rather than the shared token section.
 - Expired or 401-rejected tokens prefer refresh-token rotation and persist the rotated successor; refresh requests always target the token's recorded `issuer` rather than switching to the profile's regional `service`.

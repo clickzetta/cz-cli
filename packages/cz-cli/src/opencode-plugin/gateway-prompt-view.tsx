@@ -33,7 +33,7 @@ import {
 function openBrowser(url: string) {
   const opener = browserOpenCommandForPlatform(process.platform, url)
   try {
-    spawn(opener.command, opener.args, { detached: true, stdio: "ignore" })
+    spawn(opener.command, opener.args, { ...opener.options, detached: true, stdio: "ignore" })
       .once("error", () => {})
       .unref()
   } catch {

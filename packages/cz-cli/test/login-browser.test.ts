@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { get } from "node:http"
 
 import { isLocalCallbackEnabled } from "@clickzetta/sdk"
-import { loginWithBrowser, oauthBrowserCommand } from "../src/commands/login-browser"
+import { loginWithBrowser } from "../src/commands/login-browser"
 
 const realFetch = globalThis.fetch
 
@@ -17,16 +17,6 @@ const ISSUER = "https://api.example.com"
 // --oauth-url uat-… could open production. Now the host must come from here.
 const AUTHORIZE_HOST = "https://login.partner.example.net"
 const DISCOVERY_URL = `${ISSUER}/.well-known/oauth-authorization-server`
-
-test("Windows OAuth browser launch passes the full authorize URL without a shell", () => {
-  const url = `${AUTHORIZE_HOST}/oauth2/authorize?client_id=official-cli&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback&scope=profile+offline_access&code_challenge=example-challenge&code_challenge_method=S256&state=example-state`
-
-  expect(oauthBrowserCommand("win32", url)).toEqual({
-    command: "rundll32.exe",
-    args: ["url.dll,FileProtocolHandler", url],
-    options: { stdio: "ignore", detached: true, shell: false },
-  })
-})
 
 const DISCOVERY_DOC = {
   // Must equal the request URL after normalization or the library rejects it
