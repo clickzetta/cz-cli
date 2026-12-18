@@ -5,7 +5,8 @@ import { generateKeyPairSync } from "node:crypto"
 import { createServer } from "http"
 import { tmpdir } from "os"
 import { join } from "path"
-import { JDBC_EXAMPLE, SETUP_LOGIN_METHODS, accountLoginUrlForService, browserOpenCommandForPlatform, resolveOrAutoSelectOption } from "../src/commands/setup"
+import { JDBC_EXAMPLE, SETUP_LOGIN_METHODS, accountLoginUrlForService, resolveOrAutoSelectOption } from "../src/commands/setup"
+import { browserOpenCommandForPlatform } from "../src/util/browser"
 
 function run(args: string[], home = mkdtempSync(join(tmpdir(), "cz-setup-guidance-"))) {
   const result = spawnSync("bun", ["./src/main.ts", ...args], {
@@ -99,10 +100,23 @@ describe("setup guidance", () => {
     )
   })
 
-  test("uses cmd.exe for Windows browser open because start is a shell builtin", () => {
-    expect(browserOpenCommandForPlatform("win32", "https://accounts.clickzetta.com/register?ref=cz-cli")).toEqual({
-      command: "cmd.exe",
-      args: ["/c", "start", "", "https://accounts.clickzetta.com/register?ref=cz-cli"],
+  test("passes the complete URL as one browser argument without a shell", () => {
+    const url = "https://login.example.com/sign-in?ref=cz-cli&fallback=%2Fbilling%3Fplan%3Da%26b&scope=profile+offline_access"
+
+    expect(browserOpenCommandForPlatform("win32", url)).toEqual({
+      command: "rundll32.exe",
+      args: ["url.dll,FileProtocolHandler", url],
+      options: { shell: false },
+    })
+    expect(browserOpenCommandForPlatform("darwin", url)).toEqual({
+      command: "open",
+      args: [url],
+      options: { shell: false },
+    })
+    expect(browserOpenCommandForPlatform("linux", url)).toEqual({
+      command: "xdg-open",
+      args: [url],
+      options: { shell: false },
     })
   })
 

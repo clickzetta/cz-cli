@@ -14,7 +14,7 @@ import { parseJdbcUrl } from "../connection/jdbc.js"
 import { registerBootstrapCommands } from "./profile-bootstrap.js"
 import { getExecContext, execSql, isQueryResult } from "./exec.js"
 import { accountLoginUrlForService } from "./account-login.js"
-import { browserOpenCommandForPlatform } from "./setup.js"
+import { browserOpenCommandForPlatform } from "../util/browser.js"
 import { VERSION } from "../version.js"
 
 // Resolve at call time (not module load) and honor CLICKZETTA_TEST_HOME, so
@@ -126,7 +126,7 @@ async function resolveTenantNameRemotely(profile: ProfileEntry): Promise<{ tenan
 function openBrowserBestEffort(url: string): boolean {
   const opener = browserOpenCommandForPlatform(process.platform, url)
   try {
-    const result = spawnSync(opener.command, opener.args, { stdio: "ignore" })
+    const result = spawnSync(opener.command, opener.args, { ...opener.options, stdio: "ignore" })
     return !result.error && (result.status ?? 0) === 0
   } catch {
     return false

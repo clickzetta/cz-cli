@@ -371,15 +371,10 @@ function appendRef(url: string): string {
   }
 }
 
-// cz_change: moved to util/browser.ts so plugin bundles can use it without
-// importing this module (and @clack/prompts with it). Re-exported for callers
-// that already import it from here (commands/profile.ts).
-export { browserOpenCommandForPlatform } from "../util/browser.js"
-
 function openBrowser(url: string): void {
   const opener = browserOpenCommandForPlatform(process.platform, url)
   try {
-    spawn(opener.command, opener.args, { detached: true, stdio: "ignore" })
+    spawn(opener.command, opener.args, { ...opener.options, detached: true, stdio: "ignore" })
       .once("error", () => {})
       .unref()
   } catch {
