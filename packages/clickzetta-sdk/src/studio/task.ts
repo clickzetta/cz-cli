@@ -256,7 +256,7 @@ export function saveTaskConfig(config: StudioConfig, params: SaveTaskConfigParam
       ...(params.activeStartTime !== undefined && { activeStartTime: params.activeStartTime }),
       ...(params.activeEndTime !== undefined && { activeEndTime: params.activeEndTime }),
       ownerEnName: params.ownerEnName,
-      ownerCnName: params.ownerCnName,
+      ...(params.ownerCnName !== undefined && { ownerCnName: params.ownerCnName }),
       schemaName: params.schemaName,
       etlVcCode: params.etlVcCode,
       etlVcId: params.etlVcId,

@@ -992,6 +992,12 @@ function configList(value: unknown): Record<string, unknown>[] {
   return getObjectList(value).map((item) => ({ ...item }))
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 async function parseLineageForSave(sc: StudioConfig, fileId: number, schemaName: string, oldData: Record<string, unknown>, autoLineage: boolean) {
   const detail = await getTaskDetail(sc, fileId)
   const detailData = isRecord(detail.data) ? detail.data : {}
@@ -999,8 +1005,8 @@ async function parseLineageForSave(sc: StudioConfig, fileId: number, schemaName:
   const fileType = Number(detailObj.fileType ?? detailData.fileType)
   const fallback = {
     taskName: detailObj.dataFileName ?? detailObj.task_name ?? oldData.dataFileName ?? String(fileId),
-    ownerCnName: detailObj.ownerCnName ?? detailData.ownerCnName,
-    ownerEnName: detailObj.ownerEnName ?? detailData.ownerEnName,
+    ownerCnName: nonEmptyString(detailObj.ownerCnName) ?? nonEmptyString(detailData.ownerCnName) ?? nonEmptyString(oldData.ownerCnName),
+    ownerEnName: detailObj.ownerEnName ?? detailData.ownerEnName ?? oldData.ownerEnName,
     dataFileInputListReqs: configList(oldData.dataFileDependencyDTOS).map(normalizeDependencyStrategy),
     dataFileOutputListReqs: configList(oldData.fileOutputTableDTOS),
   }
@@ -1032,7 +1038,7 @@ async function parseLineageForSave(sc: StudioConfig, fileId: number, schemaName:
   const firstOutput = dataFileOutputListReqs[0]
   return {
     taskName: fallback.taskName,
-    ownerCnName: firstOutput?.ownerCnName ?? fallback.ownerCnName,
+    ownerCnName: nonEmptyString(firstOutput?.ownerCnName) ?? fallback.ownerCnName,
     ownerEnName: firstOutput?.ownerEnName ?? fallback.ownerEnName,
     dataFileInputListReqs,
     dataFileOutputListReqs,
@@ -1767,6 +1773,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
             const activeStartTime = formatIsoStartOfDay(oldData.activeStartTime as string | undefined)
             const configProperties = mergeConfigProperties(oldData.configProperties)
             const vc = await resolveScheduleVc(sc, argv, oldData)
+            const ownerCnName = nonEmptyString(taskDetail.ownerCnName) ?? nonEmptyString(taskDetailData.ownerCnName) ?? nonEmptyString(oldData.ownerCnName)
             const resp = await saveTaskConfig(sc, {
               dataFileId: fileId,
               projectId: sc.projectId,
@@ -1775,8 +1782,8 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               cronExpress,
               activeStartTime,
               activeEndTime: formatIsoStartOfDay((oldData.activeEndTime as string | undefined) ?? "2099-01-01"),
-              ownerCnName: String(taskDetail.ownerCnName ?? taskDetailData.ownerCnName ?? sc.userId),
-              ownerEnName: String(taskDetail.ownerEnName ?? taskDetailData.ownerEnName ?? sc.userId),
+              ...(ownerCnName !== undefined && { ownerCnName }),
+              ownerEnName: String(taskDetail.ownerEnName ?? taskDetailData.ownerEnName ?? oldData.ownerEnName ?? sc.userId),
               schemaName,
               etlVcCode: vc.etlVcCode,
               etlVcId: vc.etlVcId,
@@ -2900,7 +2907,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               updateBy: String(sc.userId),
               instanceName: sc.instanceName,
               cronExpress: cronResult.outputCron!,
-              ownerCnName: String(lineage.ownerCnName ?? sc.userId),
+              ...(lineage.ownerCnName !== undefined && { ownerCnName: lineage.ownerCnName }),
               ownerEnName: String(lineage.ownerEnName ?? sc.userId),
               schemaName,
               etlVcCode: vc.etlVcCode,
@@ -3023,7 +3030,7 @@ export function registerTaskCommand(cli: Argv<GlobalArgs>): void {
               cronExpress: (oldData.cronExpress as string | undefined) ?? "0 00 00 * * ? *",
               activeStartTime: formatIsoStartOfDay(oldData.activeStartTime as string | undefined),
               activeEndTime: formatIsoStartOfDay((oldData.activeEndTime as string | undefined) ?? "2099-01-01"),
-              ownerCnName: String(lineage.ownerCnName ?? sc.userId),
+              ...(lineage.ownerCnName !== undefined && { ownerCnName: lineage.ownerCnName }),
               ownerEnName: String(lineage.ownerEnName ?? sc.userId),
               schemaName,
               etlVcCode: vc.etlVcCode,
