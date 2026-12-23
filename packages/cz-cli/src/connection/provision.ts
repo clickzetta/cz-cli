@@ -300,13 +300,15 @@ function applyOAuthProfiles(
       const described = input.userInfo?.instanceName ?? ""
       const sameInstance = described.length > 0 && instance.toLowerCase() === described.toLowerCase()
       const fillConnection = name === base && !instance && Boolean(described)
+      const fillWorkspace = name === base && sameInstance && !String(profile.workspace ?? "").trim()
       applyProfileConnection(profile, {
         ...identityFields(input),
         protocol: input.protocol,
         ...((sameInstance || fillConnection) && (!input.serviceIsEntryFallback || !hasService)
           ? { service: input.service }
           : {}),
-        ...(fillConnection ? { instance: described, workspace: input.userInfo?.workspace } : {}),
+        ...(fillConnection ? { instance: described } : {}),
+        ...(fillConnection || fillWorkspace ? { workspace: input.userInfo?.workspace } : {}),
       })
       bindOAuthProfile(profile, oauthId)
       names.push(name)

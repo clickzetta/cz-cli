@@ -1,5 +1,6 @@
 import type { Argv } from "yargs"
 import { commandGroup } from "../command-group.js"
+import { CREDENTIAL_LOGIN_COMMAND, REGISTRATION_STEPS } from "../auth-onboarding.js"
 import { z } from "zod/v4"
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
@@ -258,7 +259,7 @@ function errorResult(err: unknown) {
 // 503 from the in-process agent server.
 function notConfiguredResult(reason: "no_profile" | "no_llm") {
   const text = reason === "no_profile"
-    ? "cz-cli is not configured: no ClickZetta profile found. Ask the user to run `cz-cli auth login <name>` (browser OAuth) to create one, then retry."
+    ? `cz-cli is not configured: no ClickZetta profile found. For a new account, run ${REGISTRATION_STEPS.map((command) => `\`${command}\``).join(", ")} for the user's partition or deployment and share the returned URL. Wait for the user to confirm sign-up and workspace creation, then use the browser sign-in command or have the user run \`${CREDENTIAL_LOGIN_COMMAND}\` in their own terminal. For an existing account, have them run \`cz-cli auth login <name> --partition cn\` (or intl) or \`cz-cli auth login <name> --oauth-url <oauth-issuer>\`, then retry.`
     : "cz-cli has no usable LLM API configuration. Ask the user to register one with `cz-cli agent llm add <name> --provider <provider> --api-key <key>` (or `cz-cli auth login <name> --credential <base64>`), then retry."
   return { isError: true, content: [{ type: "text" as const, text: `NOT_CONFIGURED (${reason}): ${text}` }] }
 }
@@ -313,7 +314,7 @@ function configuredModelRef(): string | undefined {
 // (which instance/credentials to use) and an agent LLM (the model the agent runs
 // on). Returns a NOT_CONFIGURED result to surface, or undefined when ready.
 // The profile arg (per-call or server default) is applied by the caller first.
-function checkConfigured(): ReturnType<typeof notConfiguredResult> | undefined {
+export function checkConfigured(): ReturnType<typeof notConfiguredResult> | undefined {
   try {
     if (Object.keys(loadProfiles()).length === 0) return notConfiguredResult("no_profile")
   } catch {

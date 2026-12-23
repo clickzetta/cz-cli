@@ -126,6 +126,15 @@ test("parseTrackingArgs redacts --password and --pat=inline forms too", () => {
   expect(spaced.args["_positional"]).toBe("s u")
 })
 
+test("parseTrackingArgs redacts custom registration URLs and keeps them out of positional telemetry", () => {
+  const url = "https://user:placeholder@accounts.example.test/register?invitation=example"
+  for (const flags of [["--register-url", url], [`--register-url=${url}`], ["--registerUrl", url]]) {
+    const result = parseTrackingArgs(["auth", "register", "trial", ...flags])
+    expect(result.positional).toEqual(["auth", "register", "trial"])
+    expect(result.args[flags[0].slice(2).split("=")[0]]).toBe("<redacted>")
+  }
+})
+
 test("parseTrackingArgs redacts malformed parameter flags before generic flag collection", () => {
   const opaque = "synthetic-opaque-param"
   const result = parseTrackingArgs([

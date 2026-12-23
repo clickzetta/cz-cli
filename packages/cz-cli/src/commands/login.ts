@@ -2,6 +2,7 @@ import type { Argv } from "yargs"
 import * as p from "@clack/prompts"
 import { toServiceUrl } from "@clickzetta/sdk"
 import type { GlobalArgs } from "../cli.js"
+import { CREDENTIAL_LOGIN_COMMAND, REGISTRATION_GUIDANCE } from "../auth-onboarding.js"
 import { error, success } from "../output/index.js"
 import { patRefusedOrNoted } from "./pat-guard.js"
 import { resolveLoginTarget, type LoginTarget } from "../connection/login-target.js"
@@ -89,8 +90,13 @@ export async function runLogin(argv: LoginArgs, deps: RunLoginDeps = {}): Promis
     let cred: Record<string, unknown>
     try {
       cred = decodeCredential(argv.credential)
-    } catch (e) {
-      error("INVALID_CREDENTIAL", `Invalid base64 or JSON: ${e instanceof Error ? e.message : String(e)}`, { format: argv.format })
+    } catch {
+      // JSON parser errors can quote the decoded credential.
+      error("INVALID_CREDENTIAL", "Invalid base64 or JSON in the quickstart credential.", { format: argv.format })
+      return
+    }
+    if (!cred || typeof cred !== "object" || Array.isArray(cred)) {
+      error("INVALID_CREDENTIAL", "The quickstart credential must decode to a JSON object.", { format: argv.format })
       return
     }
     const profileName = argv.name ?? "default"
@@ -171,10 +177,10 @@ async function runBrowserLogin(argv: LoginArgs, deps: RunLoginDeps): Promise<voi
   if (!sessionName) {
     error(
       "SESSION_NAME_REQUIRED",
-      "A session name is required. Run: cz-cli auth login <name> (e.g. cz-cli auth login company-prod). It names the shared OAuth token and the profile prefix.",
+      `A session name is required. Run \`cz-cli auth login company-prod --partition cn\` (use intl or --oauth-url <oauth-issuer> for your deployment). For quickstart login, run \`${CREDENTIAL_LOGIN_COMMAND}\` in your own terminal.`,
       {
         format: argv.format,
-        aiMessage: "Re-run with a session name as the first argument: `cz-cli auth login <name>` (pick a short label like company-prod or personal). See `cz-cli auth login --help`.",
+        aiMessage: `Pick a short session label and supply the partition or deployment issuer for browser sign-in, for example \`cz-cli auth login company-prod --partition cn\`. ${REGISTRATION_GUIDANCE} For quickstart login, have the user run \`${CREDENTIAL_LOGIN_COMMAND}\` in their own terminal.`,
       },
     )
     return
@@ -211,7 +217,7 @@ async function runBrowserLogin(argv: LoginArgs, deps: RunLoginDeps): Promise<voi
     // region, so the profile is not known to be able to run SQL even though the
     // entry host is itself a region host. We surface this at login rather than
     // let it manifest as an opaque runtime error.
-    const regionService = userInfo?.service
+    const regionService = userInfo?.service?.trim() || undefined
     const finalService = regionService ?? target.entryHost
     const serviceIsEntryFallback = !regionService
 
@@ -228,6 +234,9 @@ async function runBrowserLogin(argv: LoginArgs, deps: RunLoginDeps): Promise<voi
         instances,
       })
     }
+    const workspaceReady = combos.length > 0 || Boolean(
+      regionService && userInfo?.instanceName?.trim() && userInfo?.workspace?.trim(),
+    )
 
     // Profiles are named `<sessionName>_<workspace>_<instance>` and all share the
     // [oauth.<sessionName>] token. The global --profile selects which profile to READ and
@@ -264,16 +273,20 @@ async function runBrowserLogin(argv: LoginArgs, deps: RunLoginDeps): Promise<voi
         `Session '${sessionName}' was last signed in to '${target.supersededIssuer}', but this login went to '${target.entryHost}'. They share one token section, so the profiles under this session now carry a token from a different environment than the one their 'service' names. Use a separate session name per environment (\`cz-cli auth login <name-for-this-env>\`), or \`cz-cli auth logout ${sessionName}\` first to start clean.`,
       )
     }
-    if (serviceIsEntryFallback) {
+    if (serviceIsEntryFallback && combos.length === 0) {
       warnings.push(
         `Could not resolve a region service host from your account (no gatewayMapping); the profile's service falls back to the login entry host '${finalService}'. That entry serves OAuth, but it is not confirmed to be your account's data region, so queries may fail. Re-run login after your account has a provisioned instance.`,
       )
     }
-    if (!userInfo?.instanceName && combos.length === 0) {
+    if (!userInfo?.instanceName?.trim() && combos.length === 0) {
       warnings.push(
         "Your account has no accessible instance yet, so the profile has no instance set. Provision an instance, then re-run `cz-cli auth login`.",
       )
     }
+    const workspaceGuidance = workspaceReady
+      ? undefined
+      : "Signed in, but no usable workspace connection was discovered. Create or request access to a Lakehouse instance and workspace in the web console, then re-run `cz-cli auth login <name>` with the same session name."
+    if (workspaceGuidance) warnings.push(workspaceGuidance)
     // A re-login writes no llm.json — that is the point (its api_key may be a
     // gateway virtual key the quota flow swapped in). But then a session whose
     // FIRST login had no apiKey to write, or that predates LLM auto-config, would
@@ -342,6 +355,7 @@ async function runBrowserLogin(argv: LoginArgs, deps: RunLoginDeps): Promise<voi
     success(
       {
         logged_in: true,
+        workspace_ready: workspaceReady,
         relogin,
         // Unchanged meaning: what profiles.toml says, i.e. the profile bare commands
         // will use. A re-login normally does not write it, so it can name another
@@ -375,7 +389,7 @@ async function runBrowserLogin(argv: LoginArgs, deps: RunLoginDeps): Promise<voi
         expires_in_ms: token.expireTimeMs,
         ...(warnings.length ? { warnings } : {}),
       },
-      { format: argv.format },
+      { format: argv.format, aiMessage: workspaceGuidance },
     )
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
@@ -398,7 +412,7 @@ function classifyLoginError(msg: string): { code: string; aiMessage: string } {
   if (msg.startsWith("LOGIN_TARGET_REQUIRED")) {
     return {
       code: "LOGIN_TARGET_REQUIRED",
-      aiMessage: "No sign-in target. Re-run with a region — `cz-cli auth login <name> --partition cn` (or intl) — or `--oauth-url <host>` for internal/self-hosted. See `cz-cli auth login --help`.",
+      aiMessage: `For browser sign-in, run \`cz-cli auth login <name> --partition cn\` (or use intl) or \`cz-cli auth login <name> --oauth-url <oauth-issuer>\` for a custom deployment. ${REGISTRATION_GUIDANCE} For quickstart login, have the user run \`${CREDENTIAL_LOGIN_COMMAND}\` in their own terminal.`,
     }
   }
   if (msg.startsWith("LOGIN_CANCELLED")) {

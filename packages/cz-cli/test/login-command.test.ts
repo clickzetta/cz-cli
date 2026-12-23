@@ -171,7 +171,34 @@ describe("runLogin", () => {
     // Requirement 11.3: success output MUST NOT include token/refresh values.
     expect(out.text()).not.toContain("access-secret-xyz")
     expect(out.text()).not.toContain("refresh-secret-xyz")
-    expect(out.text()).toContain("logged_in")
+    expect(JSON.parse(out.text()).data).toMatchObject({ logged_in: true, workspace_ready: true })
+    expect(process.exitCode).toBe(0)
+  })
+
+  test.each([
+    ["region service", { ...KNOWN_RESULT.userInfo, service: undefined }],
+    ["instance", { ...KNOWN_RESULT.userInfo, instanceName: undefined }],
+    ["workspace", { ...KNOWN_RESULT.userInfo, workspace: undefined }],
+    ["userinfo", undefined],
+  ] as const)("keeps the OAuth session when %s is missing", async (_missing, userInfo) => {
+    const out = captureStdout()
+    try {
+      await runLogin(makeArgs(), {
+        loginWithBrowser: async () => ({ token: KNOWN_TOKEN, userInfo }),
+        resolveLoginTarget: async () => makeTarget(),
+      })
+    } finally {
+      out.restore()
+    }
+
+    expect(JSON.parse(out.text()).data).toMatchObject({
+      logged_in: true,
+      workspace_ready: false,
+      profiles: [PROFILE],
+      warnings: expect.arrayContaining([expect.stringContaining("Create or request access to a Lakehouse instance and workspace")]),
+    })
+    expect(loadProfiles()[PROFILE].service).toBe(userInfo?.service ?? makeTarget().entryHost)
+    expect(makeProfileTokenStore(PROFILE).load()).toEqual(PERSISTED_TOKEN)
     expect(process.exitCode).toBe(0)
   })
 
@@ -205,6 +232,38 @@ describe("runLogin", () => {
 
   // Multi-profile: enumeration yields several (instance × workspace) combos →
   // one profile per combo (_0/_1…), all sharing ONE [oauth.<id>] token section.
+  test("re-login fills an initially missing workspace from userinfo for the same instance", async () => {
+    const out = captureStdout()
+    try {
+      await runLogin(makeArgs(), {
+        loginWithBrowser: async () => ({
+          ...KNOWN_RESULT,
+          userInfo: { ...KNOWN_RESULT.userInfo, workspace: undefined },
+        }),
+        resolveLoginTarget: async () => makeTarget(),
+      })
+      expect(loadProfiles()[PROFILE]?.workspace).toBeUndefined()
+      expect(JSON.parse(out.text())).toMatchObject({
+        data: { logged_in: true, workspace_ready: false },
+        ai_message: expect.stringContaining("workspace in the web console"),
+      })
+    } finally {
+      out.restore()
+    }
+
+    const retry = captureStdout()
+    try {
+      await runLogin(makeArgs(), {
+        loginWithBrowser: async () => KNOWN_RESULT,
+        resolveLoginTarget: async () => makeTarget(),
+      })
+      expect(JSON.parse(retry.text()).data).toMatchObject({ logged_in: true, workspace_ready: true, relogin: true })
+      expect(loadProfiles()[PROFILE]?.workspace).toBe("quick_start")
+    } finally {
+      retry.restore()
+    }
+  })
+
   test("enumeration: writes one profile per combo sharing a single oauth token", async () => {
     configureClickzettaLlm(`${PROFILE}_0`, {
       apiKey: "legacy-api-key",
@@ -213,6 +272,7 @@ describe("runLogin", () => {
     setActiveModel(`${PROFILE}_0/qwen/qwen3-coder-plus`)
     const resultWithInstances: BrowserLoginResult = {
       ...KNOWN_RESULT,
+      userInfo: { ...KNOWN_RESULT.userInfo, service: undefined },
       instances: [
         { instanceId: 159973, instanceName: "89b94150", service: "cn-shanghai-alicloud.api.clickzetta.com" },
         { instanceId: 271876, instanceName: "453c81e6", service: "cn-shanghai-alicloud.api.clickzetta.com" },
@@ -279,7 +339,8 @@ describe("runLogin", () => {
     expect(llm.llm[`${PROFILE}_0`]).toBeUndefined()
     expect(llm.model).toBe(`${PROFILE}/qwen/qwen3-coder-plus`)
 
-    expect(out.text()).toContain("logged_in")
+    expect(JSON.parse(out.text()).data).toMatchObject({ logged_in: true, workspace_ready: true })
+    expect(out.text()).not.toContain("falls back to the login entry host")
     expect(out.text()).toContain(`${PROFILE}_quick_start_89b94150`)
     expect(process.exitCode).toBe(0)
   })

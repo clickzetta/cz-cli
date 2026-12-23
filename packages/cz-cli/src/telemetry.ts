@@ -31,6 +31,9 @@ export const SENSITIVE_KEYS: ReadonlySet<string> = new Set([
   "login",
   "jdbc",
   "jdbc-url",
+  // Custom registration links can carry invitation parameters or rejected userinfo.
+  "register-url",
+  "registerurl",
 ])
 
 /**
