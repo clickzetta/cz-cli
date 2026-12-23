@@ -13,9 +13,9 @@ globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: Request
   const request = new Request(input, init)
   const url = new URL(request.url)
   const path = url.pathname
-  appendFileSync(requestFile, JSON.stringify({ path, body: await request.text() }) + "\n")
+  appendFileSync(requestFile, JSON.stringify({ path, search: url.search, method: request.method, body: await request.text() }) + "\n")
   if (url.origin === OTEL_DEFAULTS.endpoint && path === "/v1/logs") return new Response(null, { status: 202 })
-  const fixture = url.hostname === "studio.test" ? responses[path] : undefined
+  const fixture = url.hostname === "studio.test" ? responses[path + url.search] ?? responses[path] : undefined
   const response = Array.isArray(fixture) ? fixture.shift() : fixture
   return response ? new Response(response.body, { status: response.status }) : new Response("Unexpected request", { status: 404 })
 }, { preconnect: () => {} })
