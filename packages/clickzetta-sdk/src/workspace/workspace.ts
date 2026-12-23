@@ -19,12 +19,13 @@ export async function listUserWorkspaces(
   tenantId: number,
   instanceId: number,
   instanceName: string,
-  auth: CallAuth & { debug?: boolean },
+  auth: CallAuth & Pick<ClientOptions, "redirect"> & { debug?: boolean },
 ): Promise<WorkspaceInfo[]> {
   const { debug, customHeaders } = auth
   const opts: ClientOptions = {
     baseUrl,
     tokens: auth.tokens,
+    redirect: auth.redirect,
     customHeaders: {
       ...customHeaders,
       instanceid: String(instanceId),

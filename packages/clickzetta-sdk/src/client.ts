@@ -27,6 +27,8 @@ export interface ClientOptions {
    */
   tokens: TokenSource
   customHeaders?: Record<string, string>
+  /** Pass "error" to prevent authenticated requests from following redirects. */
+  redirect?: RequestRedirect
   /** Omit untrusted response text from HTTP and JSON parsing errors. */
   omitResponseBodyInErrors?: boolean
   traceparent?: string
@@ -146,6 +148,7 @@ async function doRequest<T>(
             ? Object.fromEntries(Object.entries(headers).filter(([name]) => name !== "content-type"))
             : headers,
         body: body instanceof FormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
+        redirect: opts.redirect,
         signal: deadline.signal,
       })
       const text = await resp.text()
