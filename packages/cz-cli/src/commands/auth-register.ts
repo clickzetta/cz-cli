@@ -100,10 +100,7 @@ async function runRegister(argv: RegisterArgs): Promise<void> {
         output: process.stderr,
         message: "OAuth issuer for this deployment (ask your administrator for the issuer)",
         placeholder: "https://oauth.example.com",
-        validate: (value) => {
-          const url = parseWebUrl(value ?? "")
-          if (!url || url.href !== `${url.origin}/`) return "Enter an HTTP(S) OAuth issuer origin without credentials, path, or query."
-        },
+        validate: (value) => parseWebUrl(value ?? "") ? undefined : "Enter an HTTP(S) OAuth issuer URL without embedded credentials.",
       })
       const oauthUrl = isCancel(issuer) ? undefined : parseWebUrl(issuer)?.origin
       if (oauthUrl) return runLogin({ ...login, "oauth-url": oauthUrl })

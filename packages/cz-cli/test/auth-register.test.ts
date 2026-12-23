@@ -149,6 +149,31 @@ describe("auth register with no profiles", () => {
     })
   })
 
+  test.skipIf(process.platform === "win32").each([
+    ["CLI", ["./src/main.ts", "workspace", "list", "--format", "text"]],
+    ["runtime", ["-e", 'import { main } from "./src/bootstrap/runtime.ts"; process.exit(await main(["workspace", "list"], true))']],
+  ])("writes %s NO_PROFILE recovery to stdout with redirected stdin and terminal stderr", async (_label, args) => {
+    const stdout = join(home, "stdout")
+    const child = Bun.spawn([
+      "/bin/sh", "-c",
+      'exec </dev/null > "$CZ_REGISTER_STDOUT"; test ! -t 0 && test -t 2 || exit 99; exec "$@"',
+      "sh", process.execPath, ...args,
+    ], {
+      cwd,
+      env: cliEnv({ CZ_REGISTER_STDOUT: stdout }),
+      timeout: 8000,
+      terminal: { data() {} },
+    })
+    try {
+      expect(await child.exited).toBe(1)
+      expect(await Bun.file(stdout).json()).toMatchObject({
+        error: { code: "NO_PROFILE", next_step: "cz-cli auth login prod --partition cn" },
+      })
+    } finally {
+      child.terminal?.close()
+    }
+  }, 12000)
+
   test.skipIf(process.platform === "win32")("lets a terminal user pick a partition and enter a masked credential", async () => {
     const credential = Buffer.from(JSON.stringify({ instanceName: "trial-instance", accessToken: "synthetic-terminal-secret" })).toString("base64")
     const result = await terminalCli(["auth", "register", "terminal-trial", "--no-open"], [
@@ -163,13 +188,13 @@ describe("auth register with no profiles", () => {
     expect(readFileSync(join(home, ".clickzetta", "profiles.toml"), "utf8")).toContain("[profiles.terminal-trial]")
   }, 12000)
 
-  test.skipIf(process.platform === "win32")("asks for the custom OAuth issuer when the terminal user presses Enter", async () => {
+  test.skipIf(process.platform === "win32")("uses the origin of a custom OAuth URL entered after sign-up", async () => {
     const result = await terminalCli([
       "auth", "register", "terminal-trial", "--register-url", "https://accounts.example.test/join", "--no-open",
     ], [
       { prompt: "paste your quickstart credential here", value: "" },
       // OAuth rejects plaintext discovery before making any request.
-      { prompt: "OAuth issuer for this deployment", value: "http://localhost:9" },
+      { prompt: "OAuth issuer for this deployment", value: "http://localhost:9/api" },
     ])
     expect(result.exitCode).toBe(1)
     expect(result.promptsAnswered).toBe(2)

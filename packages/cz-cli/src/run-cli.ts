@@ -279,7 +279,7 @@ async function hasConfiguredLlm() {
 }
 
 export function emitNoProfile(runtime: CliRuntime, rawArgs?: string[]): never {
-  if (runtime.stderr.isTTY) {
+  if (process.stdin.isTTY && runtime.stderr.isTTY) {
     runtime.stderr.write(noProfileTtyMessage())
   } else {
     const outputArgs = parseOutputArgs(rawArgs ?? [])

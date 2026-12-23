@@ -220,7 +220,7 @@ async function runRuntime(args: string[], agentRuntime: boolean): Promise<number
   }
 
   function exitNoProfile(): number {
-    if (process.stderr.isTTY) {
+    if (process.stdin.isTTY && process.stderr.isTTY) {
       process.stderr.write(noProfileTtyMessage())
     } else {
       process.stdout.write(JSON.stringify(noProfilePayload()) + "\n")
