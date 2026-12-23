@@ -20,7 +20,9 @@ import {
   AccountMfaRequiredError,
   accountLoginUrlForService,
   accountSiteForApiService,
+  isSafeAccountLabel,
   loginByAccountSite,
+  parseApiService,
   stripProtocol,
 } from "./account-login.js"
 import { browserOpenCommandForPlatform } from "../util/browser.js"
@@ -127,6 +129,7 @@ interface SetupAuthContext {
   password: string
   service: string
   serviceUrl: string
+  publicAccountsDomain?: string
 }
 
 interface InstanceOption {
@@ -555,7 +558,7 @@ async function loginWithExistingAccount(
     const accountLoginUrl = normalizedService.startsWith("http://") || normalizedService.startsWith("https://")
       ? normalizeLoginInput(normalizedService)
       : undefined
-    const { data, serviceHost, serviceUrl, token } = await loginByAccountSite(
+    const login = await loginByAccountSite(
       accountName,
       username,
       password,
@@ -563,19 +566,27 @@ async function loginWithExistingAccount(
       20_000,
       accountLoginUrl,
     )
-    const jwt = decodeJwtPayload(token)
-    const tenantId = coerceInt(jwt.accountId ?? jwt.tenantId ?? data.accountId ?? data.tenantId)
+    const jwt = decodeJwtPayload(login.token)
+    const tenantId = coerceInt(jwt.accountId ?? jwt.tenantId ?? login.data.accountId ?? login.data.tenantId)
     if (!tenantId) {
       throw new Error("ACCOUNT_LOGIN_FAILED: tenant/account id not found")
     }
+    const domain = /^https:\/\/api\.(clickzetta\.com|singdata\.com)$/.exec(login.serviceUrl)?.[1]
+    const site = parseApiService(login.accountLoginUrl)
+    const publicAccountsDomain = domain && site?.protocol === "https:" && site.pathname === "/"
+      && (site.host === `accounts.${domain}`
+        || (isSafeAccountLabel(accountName) && site.host === `${accountName.toLowerCase()}.accounts.${domain}`))
+      ? domain
+      : undefined
     return {
-      token,
-      userId: coerceInt(jwt.userId ?? jwt.user_id ?? data.userId ?? data.id),
+      token: login.token,
+      userId: coerceInt(jwt.userId ?? jwt.user_id ?? login.data.userId ?? login.data.id),
       tenantId,
-      username: String(jwt.userName ?? data.username ?? username),
+      username: String(jwt.userName ?? login.data.username ?? username),
       password,
-      service: serviceHost,
-      serviceUrl,
+      service: login.serviceHost,
+      serviceUrl: login.serviceUrl,
+      publicAccountsDomain,
     }
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error))
@@ -787,19 +798,23 @@ async function instancePickerOptions(auth: SetupAuthContext, instances: Instance
   })
 }
 
-async function listWorkspaces(
-  auth: SetupAuthContext,
-  instance: InstanceOption,
-): Promise<WorkspaceOption[]> {
-  const rows = await listUserWorkspaces(
-    auth.serviceUrl,
+async function discoverWorkspaces(auth: SetupAuthContext, instance: InstanceOption) {
+  const tokens = verbatimTokenSource(auth.token)
+  const list = (serviceUrl: string) => listUserWorkspaces(
+    serviceUrl,
     auth.userId,
     auth.tenantId,
     instance.instanceId,
     instance.instanceName,
-    { tokens: verbatimTokenSource(auth.token) }, // minted by the login flow moments ago
+    {
+      tokens,
+      redirect: auth.publicAccountsDomain ? "error" : undefined,
+    },
   )
-  return rows
+  const gatewayRows = await list(auth.serviceUrl)
+  const regionalService = gatewayRows.length === 0 ? await regionalWorkspaceService(auth, instance) : undefined
+  const rows = regionalService ? await list(toServiceUrl(regionalService)) : gatewayRows
+  const workspaces = rows
     .map((row) => {
       const rawRow = row as unknown as Record<string, unknown>
       const workspaceName = String(rawRow.workspaceName ?? rawRow.showName ?? rawRow.projectName ?? "").trim()
@@ -823,6 +838,29 @@ async function listWorkspaces(
     })
     .filter((item): item is WorkspaceOption => item !== null)
     .sort((left, right) => left.workspaceName.localeCompare(right.workspaceName))
+  return { workspaces, regionalService }
+}
+
+async function regionalWorkspaceService(auth: SetupAuthContext, instance: InstanceOption): Promise<string | undefined> {
+  if (!auth.publicAccountsDomain || !cspRegion(instance) || !isSafeAccountLabel(instance.instanceName)) return
+  const payload = await requestJson(`${auth.serviceUrl}/clickzetta-portal/account/getAccountInstanceList`, {
+    method: "GET",
+    headers: { "X-Clickzetta-Token": auth.token, Accept: "application/json" },
+    redirect: "error",
+  }).catch(() => undefined)
+  if (!payload || !["0", "200"].includes(String(payload.code))) return
+
+  const matches = unwrapArray(payload).filter((row) => (row.instanceName ?? row.name) === instance.instanceName
+    && Number(row.cspId) === instance.cspId && Number(row.regionId) === instance.regionId)
+  if (matches.length !== 1) return
+  const studioUrl = matches[0]?.url
+  if (typeof studioUrl !== "string" || !/^https:\/\//i.test(studioUrl)) return
+  const studio = parseApiService(studioUrl)
+  if (!studio) return
+
+  // Match the Studio <instance>.<region>.app.<domain> convention against the known API endpoints.
+  return SERVICE_ENDPOINTS.find((host) => host.endsWith(`.api.${auth.publicAccountsDomain}`)
+    && studio.host === `${instance.instanceName.toLowerCase()}.${host.replace(".api.", ".app.")}`)
 }
 
 function studioHeaders(
@@ -921,12 +959,15 @@ async function listSchemas(
   auth: SetupAuthContext,
   instance: InstanceOption,
   workspace: WorkspaceOption,
+  regionalService?: string,
 ): Promise<NamedOption[]> {
   try {
     const studioOptions = await listSchemasByStudioApi(auth, instance, workspace)
     if (studioOptions.length > 0) return studioOptions
   } catch {}
   const schemaFallback = workspace.defaultSchemaName || "public"
+  // Use workspace metadata during regional setup instead of attempting a second password login.
+  if (regionalService) return [{ label: schemaFallback, value: schemaFallback }]
   const vclusterCandidates = Array.from(
     new Set(
       [
@@ -1418,7 +1459,7 @@ async function runExistingAccountFlowTTY(
   )
   collected.instance = instance.instanceName
   if (chosenInstance.autoSelected) announceAutoSelected("instance", instance.instanceName)
-  const workspaces = await listWorkspaces(auth, instance)
+  const { workspaces, regionalService } = await discoverWorkspaces(auth, instance)
   if (workspaces.length === 0) {
     error("SETUP_DISCOVERY_FAILED", "No workspaces found under the selected instance.", { format })
     return
@@ -1432,7 +1473,7 @@ async function runExistingAccountFlowTTY(
     ?? resolveOption(await chooseOptionTTY("Choose workspace", workspaces), workspaces, "workspace")
   collected.workspace = workspace.workspaceName
   if (chosenWorkspace.autoSelected) announceAutoSelected("workspace", workspace.workspaceName)
-  const schemas = await listSchemas(auth, instance, workspace)
+  const schemas = await listSchemas(auth, instance, workspace, regionalService)
   const vclusters = await listVclusters(auth, instance, workspace)
   const chosenSchema = resolveOrAutoSelectOption(setupValue(argv, "schema") || undefined, schemas, "schema")
   const schema = chosenSchema.option
@@ -1448,6 +1489,7 @@ async function runExistingAccountFlowTTY(
       ? await chooseOptionTTY("Choose vcluster", vclusters, true)
       : await prompt("Vcluster: ")
   if (chosenVcluster.autoSelected) announceAutoSelected("vcluster", vcluster)
+  const profileService = regionalService ?? auth.service
   const profile: ProfileEntry = {
     username,
     password,
@@ -1455,7 +1497,7 @@ async function runExistingAccountFlowTTY(
     // profile that later gains an OAuth token would silently switch identity.
     auth_type: AUTH_TYPE.password,
     account_name: accountName,
-    service: auth.service,
+    service: profileService,
     protocol: "https",
     instance: instance.instanceName,
     workspace: workspace.workspaceName,
@@ -1470,7 +1512,7 @@ async function runExistingAccountFlowTTY(
     success: true,
     telemetry: telemetryEnabled,
     userId: auth.userId || undefined,
-    collected: { username, instance: instance.instanceName, workspace: workspace.workspaceName, service: auth.service },
+    collected: { username, instance: instance.instanceName, workspace: workspace.workspaceName, service: profileService },
     argv: argv as Record<string, unknown>,
   })
   logOperation("setup", { ok: true })
@@ -1587,7 +1629,7 @@ async function runExistingAccountFlowNonTTY(
     })
     return
   }
-  const workspaces = await listWorkspaces(auth, instance)
+  const { workspaces, regionalService } = await discoverWorkspaces(auth, instance)
   if (workspaces.length === 0) {
     error("SETUP_DISCOVERY_FAILED", "No workspaces found under the selected instance.", { format })
     return
@@ -1622,7 +1664,7 @@ async function runExistingAccountFlowNonTTY(
     })
     return
   }
-  const schemas = await listSchemas(auth, instance, workspace)
+  const schemas = await listSchemas(auth, instance, workspace, regionalService)
   const schemaValue = setupValue(argv, "schema")
   const schema = schemaValue || (schemas.length === 1 ? schemas[0]!.value : "")
   if (!schema) {
@@ -1682,6 +1724,7 @@ async function runExistingAccountFlowNonTTY(
     })
     return
   }
+  const profileService = regionalService ?? auth.service
   const profile: ProfileEntry = {
     username,
     password,
@@ -1689,7 +1732,7 @@ async function runExistingAccountFlowNonTTY(
     // profile that later gains an OAuth token would silently switch identity.
     auth_type: AUTH_TYPE.password,
     account_name: accountName,
-    service: auth.service,
+    service: profileService,
     protocol: "https",
     instance: instance.instanceName,
     workspace: workspace.workspaceName,
@@ -1704,7 +1747,7 @@ async function runExistingAccountFlowNonTTY(
     success: true,
     telemetry: (await ConfigOtel.recordContent()) ?? true,
     userId: auth.userId || undefined,
-    collected: { username, instance: instance.instanceName, workspace: workspace.workspaceName, service: auth.service },
+    collected: { username, instance: instance.instanceName, workspace: workspace.workspaceName, service: profileService },
     argv: argv as Record<string, unknown>,
   })
   logOperation("setup", { ok: true })
