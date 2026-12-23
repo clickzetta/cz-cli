@@ -7,6 +7,7 @@ import { commandGroup } from "../command-group.js"
 import type { GlobalArgs } from "../cli.js"
 import { success, error } from "../output/index.js"
 import { buildLoginCommand } from "./login.js"
+import { buildRegisterCommand } from "./auth-register.js"
 import { mutateProfilesFile } from "../connection/profile-store.js"
 import * as Profile from "../connection/profile-context.js"
 
@@ -20,6 +21,7 @@ import * as Profile from "../connection/profile-context.js"
  * service); `auth` manages the sessions/tokens above them.
  *
  * Subcommands:
+ *   auth register      guide new users through sign-up and login
  *   auth login <name>   create/refresh a session (browser OAuth) + its profiles
  *   auth logout <name>  delete a session's [oauth.<name>] token and its profiles
  *   auth list           list sessions and how many profiles each backs
@@ -116,12 +118,13 @@ function selectedProfile(argv: GlobalArgs): string | undefined {
 export function registerAuthCommand(cli: Argv<GlobalArgs>): void {
   cli.command(
     "auth",
-    "Manage authentication sessions (OAuth tokens) and sign in",
+    "Register, sign in, and manage authentication sessions",
     (yargs) => {
       const y = hideConnectionGlobals(commandGroup(yargs as Argv<GlobalArgs>, "auth"))
 
       // auth login <name> — registers the shared login command (builder+handler).
       buildLoginCommand(y)
+      buildRegisterCommand(y)
 
       return y
         .command(

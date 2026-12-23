@@ -300,13 +300,15 @@ function applyOAuthProfiles(
       const described = input.userInfo?.instanceName ?? ""
       const sameInstance = described.length > 0 && instance.toLowerCase() === described.toLowerCase()
       const fillConnection = name === base && !instance && Boolean(described)
+      const fillWorkspace = name === base && sameInstance && !String(profile.workspace ?? "").trim()
       applyProfileConnection(profile, {
         ...identityFields(input),
         protocol: input.protocol,
         ...((sameInstance || fillConnection) && (!input.serviceIsEntryFallback || !hasService)
           ? { service: input.service }
           : {}),
-        ...(fillConnection ? { instance: described, workspace: input.userInfo?.workspace } : {}),
+        ...(fillConnection ? { instance: described } : {}),
+        ...(fillConnection || fillWorkspace ? { workspace: input.userInfo?.workspace } : {}),
       })
       bindOAuthProfile(profile, oauthId)
       names.push(name)
@@ -372,6 +374,23 @@ function applyOAuthProfiles(
     preferredKey === EMPTY_CONNECTION_KEY
       ? undefined
       : names.find((name) => connectionKey(profiles[name].instance, profiles[name].workspace) === preferredKey)
+  const fallback = profiles[base]
+  if (
+    relogin &&
+    combos.length > 0 &&
+    data.default_profile === base &&
+    fallback?.oauth === oauthId &&
+    (!String(fallback.instance ?? "").trim() || !String(fallback.workspace ?? "").trim())
+  ) {
+    const discovered = [preferred, ...names].find((name) => {
+      if (!name) return false
+      const profile = profiles[name]
+      return [profile.service, profile.instance, profile.workspace].every(
+        (value) => typeof value === "string" && value.trim().length > 0,
+      )
+    })
+    if (discovered) data.default_profile = discovered
+  }
   ensureDefaultProfile(data, relogin, preferred ?? names[0]!, owned)
   const selected = typeof data.default_profile === "string" ? data.default_profile : undefined
   return {

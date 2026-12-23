@@ -13,7 +13,29 @@
  * client), so the boundary attaches the real error and cause as `data.detail`.
  */
 import { describe, expect, test } from "bun:test"
-import { formatToolError } from "../src/commands/mcp.ts"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { checkConfigured, formatToolError } from "../src/commands/mcp.ts"
+
+test("MCP preflight offers registration and quickstart login on a machine without a profile", () => {
+  const previousHome = process.env.CLICKZETTA_TEST_HOME
+  const home = mkdtempSync(join(tmpdir(), "cz-mcp-onboarding-"))
+  process.env.CLICKZETTA_TEST_HOME = home
+  try {
+    const result = checkConfigured()
+    expect(result?.isError).toBe(true)
+    const message = result?.content[0]?.text
+    expect(message).toContain("NOT_CONFIGURED (no_profile)")
+    expect(message).toContain("cz-cli auth register --partition cn --no-open")
+    expect(message).toContain("cz-cli auth login <name> --credential <base64_string>")
+    expect(message).toContain("in their own terminal")
+  } finally {
+    if (previousHome === undefined) delete process.env.CLICKZETTA_TEST_HOME
+    if (previousHome !== undefined) process.env.CLICKZETTA_TEST_HOME = previousHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 describe("formatToolError", () => {
   test("a 500 body with detail names the real cause, not just the ref", () => {

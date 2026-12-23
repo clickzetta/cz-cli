@@ -15,6 +15,7 @@ import { registerCommands } from "./register-commands.js"
 import { SubcommandHelpShown } from "./subcommand-help.js"
 import { TASK_PARAM_FLAG, TASK_PARAM_TYPE_FLAG, TASK_PARAMS_FLAG } from "./task-param-args.js"
 import { trackCommand, parseTrackingArgs } from "./telemetry.js"
+import { noProfilePayload, noProfileTtyMessage } from "./auth-onboarding.js"
 
 interface CliRuntime {
   stdout: Pick<typeof process.stdout, "write" | "isTTY">
@@ -220,26 +221,6 @@ function extractGlobalFormatArgs(args: string[]) {
   return { formatArgs, remaining }
 }
 
-function noProfilePayload() {
-  return {
-    error: {
-      code: "NO_PROFILE",
-      message: "No ClickZetta profile configured.",
-      next_step: "cz-cli auth login <name>",
-      next_steps: [
-        "cz-cli auth login <name>",
-        "cz-cli auth login <name> --credential <base64_string>",
-        "cz-cli auth login <name> --username <username> --password <password> --account-name <account_name>",
-      ],
-      register_urls: [
-        "https://accounts.clickzetta.com/register?ref=cz-cli",
-        "https://accounts.singdata.com/register?ref=cz-cli",
-      ],
-      llm_help: "cz-cli agent llm --help",
-    },
-  }
-}
-
 function noLlmConfiguredPayload() {
   return {
     error: {
@@ -248,25 +229,6 @@ function noLlmConfiguredPayload() {
       ...LLM_ONBOARDING,
     },
   }
-}
-
-function noProfileTtyMessage() {
-  return (
-    "\n  No ClickZetta profile configured.\n" +
-    "  Run one of the following:\n\n" +
-    "    cz-cli auth login <name>\n" +
-    "      Recommended. Browser sign-in; <name> labels this login (e.g. company-prod).\n" +
-    "      Discovers your instances/workspaces and creates a profile for each.\n\n" +
-    "    cz-cli auth login <name> --credential <base64_string>\n" +
-    "      New-user fast path from a registration token\n\n" +
-    "    cz-cli auth login <name> --username <username> --password <password> --account-name <account_name>\n" +
-    "      Existing-account non-TTY flow; cz-cli will tell you the next required step\n\n" +
-    "  Register at:\n" +
-    "    https://accounts.clickzetta.com/register?ref=cz-cli (China)\n" +
-    "    https://accounts.singdata.com/register?ref=cz-cli (International)\n\n" +
-    "  LLM configuration is separate:\n" +
-    "    cz-cli agent llm --help\n\n"
-  )
 }
 
 function noLlmConfiguredTtyMessage() {
@@ -317,7 +279,7 @@ async function hasConfiguredLlm() {
 }
 
 export function emitNoProfile(runtime: CliRuntime, rawArgs?: string[]): never {
-  if (runtime.stderr.isTTY) {
+  if (process.stdin.isTTY && runtime.stderr.isTTY) {
     runtime.stderr.write(noProfileTtyMessage())
   } else {
     const outputArgs = parseOutputArgs(rawArgs ?? [])

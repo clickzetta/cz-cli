@@ -9,6 +9,7 @@ import { CLICKZETTA_AGENT_SYSTEM_PROMPT } from "../agent-system-prompt.js"
 import { parseAgentTimeoutMs } from "./runtime-config.js"
 import { KNOWN_GLOBAL_FLAGS } from "../cli.js"
 import { applyBaseOpencodeEnv, applyAgentRuntimeInjection } from "./opencode-injection.js"
+import { noProfilePayload, noProfileTtyMessage } from "../auth-onboarding.js"
 
 let globalHandlersRegistered = false
 
@@ -219,42 +220,10 @@ async function runRuntime(args: string[], agentRuntime: boolean): Promise<number
   }
 
   function exitNoProfile(): number {
-    const isTTY = process.stderr.isTTY
-    if (isTTY) {
-      process.stderr.write(
-        "\n  No ClickZetta profile configured.\n" +
-        "  Run one of the following:\n\n" +
-        "    cz-cli auth login <name>\n" +
-        "      Recommended. Browser sign-in; <name> labels this login (e.g. company-prod).\n" +
-        "      Discovers your instances/workspaces and creates a profile for each.\n\n" +
-        "    cz-cli auth login <name> --credential <base64_string>\n" +
-        "      New-user fast path from a registration token\n\n" +
-        "    cz-cli auth login <name> --username <username> --password <password> --account-name <account_name>\n" +
-        "      Existing-account non-TTY flow; cz-cli will tell you the next required step\n\n" +
-        "  Register at:\n" +
-        "    https://accounts.clickzetta.com/register?ref=cz-cli (China)\n" +
-        "    https://accounts.singdata.com/register?ref=cz-cli (International)\n\n" +
-        "  LLM configuration is separate:\n" +
-        "    cz-cli agent llm --help\n\n",
-      )
+    if (process.stdin.isTTY && process.stderr.isTTY) {
+      process.stderr.write(noProfileTtyMessage())
     } else {
-      process.stdout.write(JSON.stringify({
-        error: {
-          code: "NO_PROFILE",
-          message: "No ClickZetta profile configured.",
-          next_step: "cz-cli auth login <name>",
-          next_steps: [
-            "cz-cli auth login <name>",
-            "cz-cli auth login <name> --credential <base64_string>",
-            "cz-cli auth login <name> --username <username> --password <password> --account-name <account_name>",
-          ],
-          register_urls: [
-            "https://accounts.clickzetta.com/register?ref=cz-cli",
-            "https://accounts.singdata.com/register?ref=cz-cli",
-          ],
-          llm_help: "cz-cli agent llm --help",
-        },
-      }) + "\n")
+      process.stdout.write(JSON.stringify(noProfilePayload()) + "\n")
     }
     return 1
   }

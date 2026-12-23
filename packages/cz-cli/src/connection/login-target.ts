@@ -1,5 +1,6 @@
 import * as p from "@clack/prompts"
 import { splitEndpoint } from "../commands/account-login.js"
+import { CREDENTIAL_LOGIN_COMMAND, REGISTRATION_GUIDANCE } from "../auth-onboarding.js"
 
 /**
  * OAuth login target resolution — DELIBERATELY independent of any profile.
@@ -163,7 +164,7 @@ export async function resolveLoginTarget(args: ResolveLoginTargetArgs): Promise<
   }
 
   throw new Error(
-    "LOGIN_TARGET_REQUIRED: no login target. Pass --oauth-url <url> or --partition cn|intl (or run interactively).",
+    `LOGIN_TARGET_REQUIRED: run \`cz-cli auth login <name> --partition cn\` (or use intl) or \`cz-cli auth login <name> --oauth-url <oauth-issuer>\` for a custom deployment. ${REGISTRATION_GUIDANCE} For quickstart login, run \`${CREDENTIAL_LOGIN_COMMAND}\` in your own terminal.`,
   )
 }
 
