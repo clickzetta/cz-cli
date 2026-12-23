@@ -13,6 +13,7 @@
 ## Current Behavior
 
 - `cz-cli login` uses browser OAuth by default; `cz-cli auth login <name>` creates or refreshes a named session. Explicit credentials and password logins reuse the configuration flow, while PATs act directly as connection credentials.
+- When interactive password login opens `Choose instance`, it shows `instance-name (Region Name)` for instances with a display name in their cloud provider's region catalog. If the name is unavailable, the picker shows the instance name alone. The selected instance is saved by its original name.
 - The browser flow uses PKCE S256 and a single-use `state`, listening on a dynamic loopback port. The OAuth client is `official-cli` with scope `profile offline_access`, and identity metadata is fetched from userinfo.
 - Both OAuth login commands print the full authorization URL for manual sign-in and attempt to open the default browser.
 - Browser OAuth reports `logged_in: true` once the session and profile are saved. `workspace_ready` is `true` when the workspace catalog or userinfo supplies a regional service, instance, and workspace. When discovery is incomplete, `workspace_ready` is `false` and the CLI keeps the token and fallback profile and explains how to obtain a workspace before re-running login.

@@ -765,6 +765,28 @@ async function listInstances(auth: SetupAuthContext): Promise<InstanceOption[]> 
     .sort((left, right) => left.instanceName.localeCompare(right.instanceName))
 }
 
+async function instancePickerOptions(auth: SetupAuthContext, instances: InstanceOption[]): Promise<NamedOption[]> {
+  const cspIds = [...new Set(instances.filter((instance) => cspRegion(instance)).map((instance) => instance.cspId))]
+  const catalogs = new Map(await Promise.all(cspIds.map(async (cspId) => {
+    const payload = await requestJson(`${auth.serviceUrl}/clickzetta-portal/service/serviceRegionList?cspId=${cspId}`, {
+      method: "GET",
+      headers: { "Content-Type": "application/json", Accept: "application/json", "X-Clickzetta-Token": auth.token },
+      redirect: "error",
+    }).catch(() => null)
+    const regions = payload && (payload.code === undefined || [0, "0", 200, "200"].some((code) => code === payload.code))
+      ? unwrapArray(payload)
+      : []
+    return [cspId, regions] as const
+  })))
+
+  return instances.map((instance) => {
+    if (instance.regionId <= 0) return instance
+    const name = catalogs.get(instance.cspId)?.find((region) => coerceInt(region.id) === instance.regionId)?.name
+    const regionName = typeof name === "string" ? name.trim() : ""
+    return { label: regionName ? `${instance.label} (${regionName})` : instance.label, value: instance.value }
+  })
+}
+
 async function listWorkspaces(
   auth: SetupAuthContext,
   instance: InstanceOption,
@@ -1389,8 +1411,11 @@ async function runExistingAccountFlowTTY(
   const chosenInstance = hintedInstance
     ? { option: hintedInstance, autoSelected: !setupValue(argv, "instance") }
     : resolveOrAutoSelectOption(setupValue(argv, "instance") || undefined, instances, "instance")
-  const instance = chosenInstance.option
-    ?? resolveOption(await chooseOptionTTY("Choose instance", instances), instances, "instance")
+  const instance = chosenInstance.option ?? resolveOption(
+    await chooseOptionTTY("Choose instance", await instancePickerOptions(auth, instances)),
+    instances,
+    "instance",
+  )
   collected.instance = instance.instanceName
   if (chosenInstance.autoSelected) announceAutoSelected("instance", instance.instanceName)
   const workspaces = await listWorkspaces(auth, instance)
