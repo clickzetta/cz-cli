@@ -11,6 +11,7 @@ export const REGISTRATION_STEPS = [
 
 export const CREDENTIAL_LOGIN_COMMAND = "cz-cli auth login <name> --credential <base64_string>"
 export const REGISTRATION_GUIDANCE = "For a new account, run `cz-cli auth register --partition cn` or `cz-cli auth register --partition intl`."
+const CHINA_LOGIN_COMMAND = "cz-cli auth login prod --partition cn"
 const PASSWORD_LOGIN_COMMAND = "cz-cli auth login <name> --username <username> --password <password> --account-name <account_name>"
 
 export function noProfilePayload() {
@@ -18,9 +19,9 @@ export function noProfilePayload() {
     error: {
       code: "NO_PROFILE",
       message: "No ClickZetta profile configured.",
-      next_step: "cz-cli auth login <name>",
+      next_step: CHINA_LOGIN_COMMAND,
       next_steps: [
-        "cz-cli auth login prod --partition cn",
+        CHINA_LOGIN_COMMAND,
         "cz-cli auth login prod --partition intl",
         "cz-cli auth login default --credential <base64_string>",
         ...REGISTRATION_STEPS,

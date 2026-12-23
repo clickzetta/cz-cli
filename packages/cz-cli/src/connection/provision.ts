@@ -374,6 +374,23 @@ function applyOAuthProfiles(
     preferredKey === EMPTY_CONNECTION_KEY
       ? undefined
       : names.find((name) => connectionKey(profiles[name].instance, profiles[name].workspace) === preferredKey)
+  const fallback = profiles[base]
+  if (
+    relogin &&
+    combos.length > 0 &&
+    data.default_profile === base &&
+    fallback?.oauth === oauthId &&
+    (!String(fallback.instance ?? "").trim() || !String(fallback.workspace ?? "").trim())
+  ) {
+    const discovered = [preferred, ...names].find((name) => {
+      if (!name) return false
+      const profile = profiles[name]
+      return [profile.service, profile.instance, profile.workspace].every(
+        (value) => typeof value === "string" && value.trim().length > 0,
+      )
+    })
+    if (discovered) data.default_profile = discovered
+  }
   ensureDefaultProfile(data, relogin, preferred ?? names[0]!, owned)
   const selected = typeof data.default_profile === "string" ? data.default_profile : undefined
   return {

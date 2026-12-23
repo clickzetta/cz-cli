@@ -122,13 +122,19 @@ describe("auth register with no profiles", () => {
   test("keeps NO_PROFILE JSON and gives useful login commands in text output", () => {
     const noProfile = cli(["workspace", "list", "--format", "text"])
     expect(noProfile.exitCode).toBe(1)
-    expect(JSON.parse(noProfile.stdout).error).toMatchObject({
+    const payload = JSON.parse(noProfile.stdout)
+    expect(payload.error).toMatchObject({
       code: "NO_PROFILE",
-      next_step: "cz-cli auth login <name>",
-      next_steps: expect.arrayContaining(["cz-cli auth register --partition cn --no-open"]),
+      next_step: "cz-cli auth login prod --partition cn",
+      next_steps: expect.arrayContaining([
+        "cz-cli auth login prod --partition cn",
+        "cz-cli auth login prod --partition intl",
+        "cz-cli auth register --partition cn --no-open",
+      ]),
       register_urls: expect.arrayContaining(["https://accounts.clickzetta.com/register?ref=cz-cli"]),
       llm_help: "cz-cli agent llm --help",
     })
+    expect(payload.ai_message).toContain("which site they use")
 
     const noName = cli(["auth", "login", "--format", "text"])
     expect(noName.exitCode).toBe(1)

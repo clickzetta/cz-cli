@@ -8,7 +8,7 @@ import type { LoginTarget } from "../src/connection/login-target"
 import type { BrowserLoginResult } from "../src/commands/login-browser"
 import { configureClickzettaLlm, provisionProfileFromOAuth } from "../src/connection/provision"
 import { runAuthConfigure } from "../src/commands/setup"
-import { loadProfiles, makeProfileTokenStore, saveProfiles } from "../src/connection/profile-store"
+import { getDefaultProfileName, loadProfiles, makeProfileTokenStore, saveProfiles } from "../src/connection/profile-store"
 import { readLlmEntries, setActiveModel, writeLlmEntries } from "../src/llm/native-config"
 import { GlobalArgs } from "../src/cli"
 
@@ -230,8 +230,6 @@ describe("runLogin", () => {
     expect(process.exitCode).toBe(0)
   })
 
-  // Multi-profile: enumeration yields several (instance × workspace) combos →
-  // one profile per combo (_0/_1…), all sharing ONE [oauth.<id>] token section.
   test("re-login fills an initially missing workspace from userinfo for the same instance", async () => {
     const out = captureStdout()
     try {
@@ -262,6 +260,57 @@ describe("runLogin", () => {
     } finally {
       retry.restore()
     }
+  })
+
+  test("re-login selects the preferred catalog workspace when the default fallback has only an instance", async () => {
+    const first = captureStdout()
+    try {
+      await runLogin(makeArgs(), {
+        loginWithBrowser: async () => ({
+          ...KNOWN_RESULT,
+          userInfo: { ...KNOWN_RESULT.userInfo, workspace: undefined },
+        }),
+        resolveLoginTarget: async () => makeTarget(),
+      })
+    } finally {
+      first.restore()
+    }
+    expect(JSON.parse(first.text()).data).toMatchObject({
+      workspace_ready: false,
+      default_profile: PROFILE,
+      session_default_profile: PROFILE,
+    })
+    expect(getDefaultProfileName()).toBe(PROFILE)
+    expect(loadProfiles()[PROFILE]?.instance).toBe("89b94150")
+    expect(loadProfiles()[PROFILE]?.workspace).toBeUndefined()
+
+    const instance = { instanceId: 159973, instanceName: "89b94150", service: "dev-api.clickzetta.com" }
+    const second = captureStdout()
+    try {
+      await runLogin(makeArgs(), {
+        loginWithBrowser: async () => ({ ...KNOWN_RESULT, instances: [instance] }),
+        resolveLoginTarget: async () => makeTarget(),
+        enumerateOAuthCombos: async () =>
+          ["analytics", "quick_start"].map((workspace) => ({
+            service: instance.service,
+            instance: instance.instanceName,
+            instanceId: instance.instanceId,
+            workspace,
+          })),
+      })
+    } finally {
+      second.restore()
+    }
+    const preferred = `${PROFILE}_quick_start_89b94150`
+    expect(JSON.parse(second.text()).data).toMatchObject({
+      relogin: true,
+      workspace_ready: true,
+      default_profile: preferred,
+      session_default_profile: preferred,
+    })
+    expect(getDefaultProfileName()).toBe(preferred)
+    expect(loadProfiles()[preferred]?.workspace).toBe("quick_start")
+    expect(loadProfiles()[PROFILE]?.workspace).toBeUndefined()
   })
 
   test("enumeration: writes one profile per combo sharing a single oauth token", async () => {
