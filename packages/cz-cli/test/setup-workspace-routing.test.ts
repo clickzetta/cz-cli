@@ -22,7 +22,7 @@ async function signIn(options: {
   gateway?: string
   rows?: unknown[]
   centralWorkspaces?: boolean
-  redirect?: "catalog" | "workspace"
+  redirect?: "gateway-workspace" | "catalog" | "workspace"
   workspace?: string
   emptySchemas?: boolean
 } = {}) {
@@ -40,7 +40,10 @@ async function signIn(options: {
         data: [instance, { ...instance, id: 43, name: "other" }],
       },
       [`GET ${gateway}${catalog}`]: { data: options.rows ?? [catalogRow], redirect: options.redirect === "catalog" },
-      [`POST ${workspaces}`]: { data: options.centralWorkspaces ? workspaceRows : [] },
+      [`POST ${workspaces}`]: {
+        data: options.centralWorkspaces ? workspaceRows : [],
+        redirect: options.redirect === "gateway-workspace",
+      },
       [`POST ${regional}${workspaces}`]: { data: workspaceRows, redirect: options.redirect === "workspace" },
       "POST /clickzetta-groot/api/v1/entity/centre/schema/list": { data: options.emptySchemas ? [] : [{ name: "public" }] },
       "POST /clickzetta-lakeconsole/api/v1/vcluster/centre/list": { data: [{ name: "DEFAULT" }] },
@@ -87,7 +90,7 @@ async function signIn(options: {
       host: string; path: string; token: string | null; redirect: string; body?: unknown
     })
     const profile = Bun.file(join(home, ".clickzetta", "profiles.toml"))
-    return { result: JSON.parse(stdout.trim()), code, requests, profile: await profile.exists() ? await profile.text() : "" }
+    return { result: JSON.parse(stdout.trim()), code, requests, profile: await profile.exists() ? await profile.text() : undefined }
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -141,6 +144,16 @@ test.each([
   expect(result.requests.filter((request) => request.path === catalog)).toHaveLength(0)
   expect(result.requests.filter((request) => request.path === workspaces).map((request) => request.host)).toEqual([expected])
 })
+
+test("rejects an initial Accounts gateway workspace redirect before fallback or profile creation", async () => {
+  const result = await signIn({ redirect: "gateway-workspace", workspace: "beta" })
+  expect(result.code).toBe(1)
+  expect(result.requests.find((request) => request.path === workspaces)).toMatchObject({
+    host: central, redirect: "error", token,
+  })
+  expect(result.requests.some((request) => request.path === catalog || request.host === regional)).toBe(false)
+  expect(result.profile).toBeUndefined()
+}, 15_000)
 
 test.each(["catalog", "workspace"] as const)("rejects an authenticated %s redirect", async (redirect) => {
   const result = await signIn({ redirect })
